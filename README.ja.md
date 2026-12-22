@@ -39,7 +39,8 @@
 | **センサー群 (IIO)** | `QMI8658C` (SPI2 6軸IMU), `MMC5603` (地磁気), `STK6A7x` (照度/近接) | 動作 | `q100_sensors` で一括 IIO 登録 |
 | **トーチ LED / バイブ** | `SGM3140` (`GPIO157`) / `mt6366_vibr_reg` | 動作 | `Super + G` トーチ切替、`q100-hwctl buzz` |
 | **カメラ / 指紋** | MT6789 CAMSYS / FocalTech TEE | 非対応 | メインライン非対応 / TrustZone 専用 |
-| **Deep Sleep / VoLTE** | `s2idle` / IMS 音声 | 未対応 | 電源短押しで疑似省電力（画面OFF＋入力無効）を実装 |
+| **Deep Sleep (`s2idle`)** | Linux `freeze` (`mtk-pmic-keys` 復帰) | テスト中 | 電源短押しでカーネル `s2idle` に突入（復帰時 USB NCM 自動再バインド・Wi-Fi PS/BTIF 制御・不可時は疑似省電力へ自動フォールバック）。画面 OFF 維持は `q100-hwctl standby-toggle` |
+| **VoLTE / IMS** | MT6789 IMS 音声通話 | 未対応 | 4G LTE データ通信は `ModemManager` で動作 |
 
 ---
 
@@ -100,7 +101,9 @@ sudo Q100_USER=youruser Q100_PASS=yourpass SSH_PUBKEY=~/.ssh/id_ed25519.pub \
 | **`Super + G`** | 背面トーチ LED ON/OFF |
 | **`Super + B`** | キーボードバックライト ON/OFF |
 | **`Super + P / O`** または **`Super + Vol+/Vol-`** | 画面輝度 上げる / 下げる |
-| **`電源ボタン短押し`** | 疑似省電力モード（画面 OFF＋タッチ/タッチパッド無効）トグル |
+| **`電源ボタン短押し`** | カーネル `s2idle` スリープ / 復帰（テスト中。非 `s2idle` の画面 OFF 待機は `q100-hwctl standby-toggle`） |
+| **`Ctrl + Shift + C / V`** (`foot`) | ターミナル内コピー / ペースト |
+| **`Ctrl + Shift + O / U`** (`foot`) | ターミナル内の URL を開く / コピー |
 
 ---
 

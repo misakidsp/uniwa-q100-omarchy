@@ -158,6 +158,7 @@ in_root systemctl enable \
     seatd.service greetd.service keyd.service \
     q25-usb-gadget.service q25-firstboot.service q25-boot-ok.service \
     q25-android.service q25-connsys.service q25-bt-vhci.service \
+    q100-wlan-quiet.service \
     q25-ccci@ccci_mdinit.service >/dev/null
 in_root systemctl set-default graphical.target >/dev/null
 in_root systemctl mask systemd-networkd.service systemd-networkd-wait-online.service >/dev/null 2>&1 || true

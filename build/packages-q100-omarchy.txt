@@ -36,6 +36,7 @@ alsa-utils
 hyprland
 waybar
 foot
+wl-clipboard
 fuzzel
 mako
 swaybg

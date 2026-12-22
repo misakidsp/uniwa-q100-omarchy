@@ -1,0 +1,11 @@
+[Unit]
+Description=UNIWA Q100 suppress verbose MTK WLAN debug logging
+After=q25-connsys.service NetworkManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for i in $(seq 1 20); do [ -e /proc/net/wlan/dbgLevel ] && { echo "0xff:0x01" > /proc/net/wlan/dbgLevel; exit 0; }; sleep 1; done'
+
+[Install]
+WantedBy=multi-user.target

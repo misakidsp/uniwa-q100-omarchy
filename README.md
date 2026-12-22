@@ -39,7 +39,8 @@ Open-source mainline Linux bring-up and reproducible build scripts for running *
 | **Sensors (IIO)** | `QMI8658C` (SPI2 6-axis IMU), `MMC5603` (Mag), `STK6A7x` (ALS/PS) | Working | Combined `q100_sensors` IIO module |
 | **Torch LED / Vibrator** | `SGM3140` (`GPIO 157`) / `mt6366_vibr_reg` | Working | `Super + G` torch toggle; `q100-hwctl buzz [ms]` haptics |
 | **Cameras / Fingerprint** | MT6789 CAMSYS / FocalTech TEE | Unsupported | No mainline ISP driver / TEE-only sensor |
-| **Deep Sleep / VoLTE** | `s2idle` / IMS voice | Unsupported | Short-press Power implements low-power standby (display off + input inhibit) |
+| **Deep Sleep (`s2idle`)** | Linux `freeze` (`mtk-pmic-keys` wake) | Testing | Short-press Power enters kernel `s2idle` (auto-rebinds USB NCM, toggles Wi-Fi PS & BTIF, falls back to enhanced standby if blocked); `q100-hwctl standby-toggle` for screen-off standby |
+| **VoLTE / IMS** | MT6789 IMS voice | Unsupported | Data (4G LTE) works via `ModemManager` |
 
 ---
 
@@ -141,7 +142,9 @@ The **Side Custom Button (`GPIO 69`)** acts as **`SUPER`**, while the front **Ho
 | **`Super + G`** | Toggle rear torch LED ON/OFF |
 | **`Super + B`** | Toggle keyboard backlight ON/OFF |
 | **`Super + P / O`** or **`Super + Vol+/Vol-`** | Screen brightness up / down |
-| **`Power` (short press)** | Toggle low-power standby (display off + input inhibit) |
+| **`Power` (short press)** | Enter kernel `s2idle` sleep & wake (`Testing`; `q100-hwctl standby-toggle` for non-`s2idle` standby) |
+| **`Ctrl + Shift + C / V`** (`foot`) | Copy / paste in terminal |
+| **`Ctrl + Shift + O / U`** (`foot`) | Open / copy visible URLs in terminal |
 
 ---
 

@@ -3,11 +3,15 @@
 set -euo pipefail
 
 STATE_FILE="/run/user/$(id -u)/q100-sleep.state"
+SLEEP_LOCK="/run/user/$(id -u)/q100-sleep.lock"
 TP_OFF_FILE="/run/user/$(id -u)/q100-touchpad-off.state"
 BL_PATH="/sys/class/backlight/backlight/brightness"
 BL_MAX_PATH="/sys/class/backlight/backlight/max_brightness"
 KBD_PATH="/sys/class/leds/kbd-backlight/brightness"
 TORCH_PATH="/sys/class/leds/flashlight-torch/brightness"
+GPU_MAX_PATH="/sys/class/devfreq/13000000.gpu/max_freq"
+GPU_MIN_FREQ="390000000"
+GPU_MAX_FREQ="1100000000"
 
 osd() {
   local title="$1" body="$2"
@@ -18,8 +22,79 @@ osd() {
 set_cpu_gov() {
   local gov="$1"
   for g in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do
+    [ -e "$g" ] || continue
     [ -w "$g" ] && echo "$gov" > "$g" 2>/dev/null || sudo -n sh -c "echo $gov > $g" 2>/dev/null || true
   done
+}
+
+set_extra_cpus() {
+  local val="$1" cpus
+  if [ "$val" = "0" ]; then
+    cpus="7 6 5 4 3 2"
+  else
+    cpus="2 3 4 5 6 7"
+  fi
+  sudo -n sh -c "for c in $cpus; do [ -e /sys/devices/system/cpu/cpu\$c/online ] && echo $val > /sys/devices/system/cpu/cpu\$c/online 2>/dev/null || true; done" 2>/dev/null || true
+}
+
+set_gpu_max() {
+  local freq="$1"
+  [ -e "$GPU_MAX_PATH" ] || return 0
+  set_sysfs "$GPU_MAX_PATH" "$freq" 2>/dev/null || true
+}
+
+get_pwr_irq_count() {
+  awk '/mtk-pmic-keys/ { for (i=2; i<=9; i++) if ($i ~ /^[0-9]+$/) s+=$i } END { print s+0 }' /proc/interrupts 2>/dev/null || echo 0
+}
+
+disable_noisy_wakeups() {
+  sudo -n sh -c '
+    for w in \
+      /sys/devices/platform/soc/11200000.usb/musb-hdrc.3.auto/power/wakeup \
+      /sys/devices/platform/soc/18002000.consys/power/wakeup \
+      /sys/devices/platform/gpio-keys/power/wakeup \
+      /sys/devices/platform/soc/11017000.i2c/i2c-5/5-006b/power_supply/usb/power/wakeup \
+      /sys/devices/platform/soc/11017000.i2c/i2c-5/5-004e/power_supply/tcpm-source-psy-5-004e/power/wakeup \
+      /sys/devices/platform/fuel-gauge/power_supply/battery/power/wakeup; do
+      [ -e "$w" ] && echo disabled > "$w" 2>/dev/null || true
+    done
+  ' 2>/dev/null || true
+}
+
+unbind_usb_gadget() {
+  sudo -n sh -c '
+    G=/sys/kernel/config/usb_gadget/q25
+    [ -e "$G/UDC" ] && echo "" > "$G/UDC" 2>/dev/null || true
+  ' 2>/dev/null || true
+}
+
+rebind_usb_gadget() {
+  sudo -n sh -c '
+    G=/sys/kernel/config/usb_gadget/q25
+    [ -e "$G/UDC" ] || exit 0
+    echo "" > "$G/UDC" 2>/dev/null || true
+    sleep 0.3
+    UDC=$(ls /sys/class/udc 2>/dev/null | head -n1)
+    [ -n "$UDC" ] && echo "$UDC" > "$G/UDC" 2>/dev/null || true
+    sleep 0.5
+    ip link set usb0 mtu 1280 up 2>/dev/null || true
+    ip addr replace 10.15.19.82/24 dev usb0 2>/dev/null || true
+  ' 2>/dev/null || true
+}
+
+set_wlan_suspend_mode() {
+  local val="$1"
+  [ -e /proc/net/wlan/driver ] || return 0
+  sudo -n sh -c "printf 'SETSUSPENDMODE %s' '$val' > /proc/net/wlan/driver" 2>/dev/null || true
+}
+
+disarm_boot_watchdog() {
+  # Upstream mtk_wdt.c sets WDOG_HW_RUNNING when LK leaves WDT_MODE_EN=1, but
+  # mtk_wdt_suspend() only checks watchdog_active() (not watchdog_hw_running()),
+  # causing a hard SoC reset after 31s of real s2idle. Magic-closing /dev/watchdog0
+  # calls mtk_wdt_stop() cleanly (nowayout=0) so s2idle can last indefinitely.
+  [ -c /dev/watchdog0 ] || return 0
+  sudo -n sh -c 'printf V > /dev/watchdog0' 2>/dev/null || true
 }
 
 set_wifi_ps() {
@@ -135,39 +210,187 @@ PYEOF
     fi
     ;;
   sleep-toggle)
+    # True kernel s2idle (freeze) sleep on Power button short-press, with automatic
+    # fallback to enhanced low-power standby if s2idle cannot stay asleep.
+    exec 9>"$SLEEP_LOCK"
+    flock -n 9 || exit 0
+
+    # If currently in fallback standby mode, wake cleanly
     if [ -f "$STATE_FILE" ]; then
-      # WAKE UP
       # shellcheck disable=SC1090
       source "$STATE_FILE" || true
       rm -f "$STATE_FILE"
-      set_cpu_gov schedutil
-      set_wifi_ps off
       hyprctl dispatch 'hl.dsp.dpms({ action = "on" })' >/dev/null 2>&1 || true
-      bl="${SAVED_BL:-14}"
-      (( bl < 3 )) && bl=10
+      bl="${SAVED_BL:-14}"; (( bl < 3 )) && bl=10
       set_sysfs "$BL_PATH" "$bl"
       set_sysfs "$KBD_PATH" "${SAVED_KBD:-1}"
-      # Re-enable touch (and keypad touchpad unless manually disabled via Super+D)
+      set_input_inhibit "keyd virtual keyboard" 0
+      set_input_inhibit "gpio-keys" 0
       set_input_inhibit "q100-touchscreen" 0
-      if [ ! -f "$TP_OFF_FILE" ]; then
-        set_input_inhibit "q100-keypad-touchpad" 0
+      [ ! -f "$TP_OFF_FILE" ] && set_input_inhibit "q100-keypad-touchpad" 0
+      set_extra_cpus 1
+      set_cpu_gov schedutil
+      set_gpu_max "$GPU_MAX_FREQ"
+      set_wlan_suspend_mode 0
+      set_wifi_ps off
+      (
+        exec 9>&-
+        rebind_usb_gadget
+      ) >/dev/null 2>&1 &
+      bat=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || echo "?")
+      st=$(cat /sys/class/power_supply/battery/status 2>/dev/null || echo "")
+      osd "Q100 Wake" "BAT ${bat}% (${st})"
+      exit 0
+    fi
+
+    # 1. Instant visual blank & input inhibit
+    cur_bl=$(cat "$BL_PATH" 2>/dev/null || echo 14)
+    cur_kbd=$(cat "$KBD_PATH" 2>/dev/null || echo 1)
+    bt_was_active=0
+    systemctl is-active --quiet q25-bt-vhci.service 2>/dev/null && bt_was_active=1
+
+    set_sysfs "$KBD_PATH" 0
+    set_sysfs "$BL_PATH" 0
+    hyprctl dispatch 'hl.dsp.dpms({ action = "off" })' >/dev/null 2>&1 || true
+    set_input_inhibit "q100-touchscreen" 1
+    set_input_inhibit "q100-keypad-touchpad" 1
+    set_input_inhibit "keyd virtual keyboard" 1
+    set_input_inhibit "gpio-keys" 1
+
+    # 2. Prepare clean s2idle:
+    #    - disarm boot-enabled 31s mtk-wdt (fixes upstream mtk_wdt_suspend bug)
+    #    - disable noisy wakeup sources & unbind USB gadget UDC (silences IRQ 190 musb-hdrc)
+    #    - put MTK gen4m Wi-Fi into firmware suspend mode (SETSUSPENDMODE 1 -> CONNSYS HW sleep)
+    #    - stop BTIF bridge so BTIF_WAKEUP_IRQ (IRQ 221) doesn't immediately wake the SoC
+    #    - NEVER run 'nmcli radio wifi off' here: turning off both Wi-Fi & BT drops
+    #      CONNSYS top clock (0x18007000 unreadable) and triggers a hang on s2idle!
+    disarm_boot_watchdog
+    disable_noisy_wakeups
+    unbind_usb_gadget
+    set_wifi_ps on
+    set_wlan_suspend_mode 1
+    if [ "$bt_was_active" = "1" ]; then
+      sudo -n systemctl stop q25-bt-vhci.service 2>/dev/null || true
+    fi
+    sleep 0.6
+
+    # 3. Enter kernel s2idle; stay asleep until Power button IRQ increments
+    bounces=0
+    fallback=0
+    while true; do
+      pwr_before=$(get_pwr_irq_count)
+      t0=$(date +%s)
+      if ! sudo -n sh -c 'echo freeze > /sys/power/state' 2>/dev/null; then
+        fallback=1
+        break
       fi
+      t1=$(date +%s)
+      pwr_after=$(get_pwr_irq_count)
+      if (( pwr_after > pwr_before )); then
+        break
+      fi
+      if (( t1 - t0 < 2 )); then
+        bounces=$(( bounces + 1 ))
+        if (( bounces >= 8 )); then
+          fallback=1
+          break
+        fi
+        sleep 0.3
+      else
+        bounces=0
+        sleep 0.2
+      fi
+    done
+
+    if [ "$fallback" = "1" ]; then
+      # Stay in enhanced low-power standby; next Power press will wake via STATE_FILE
+      printf 'SAVED_BL=%s\nSAVED_KBD=%s\n' "$cur_bl" "$cur_kbd" > "$STATE_FILE"
+      set_cpu_gov powersave
+      set_gpu_max "$GPU_MIN_FREQ"
+      set_wifi_ps on
+      set_extra_cpus 0
+      (
+        exec 9>&-
+        rebind_usb_gadget
+        if [ "$bt_was_active" = "1" ]; then
+          sudo -n systemctl start q25-bt-vhci.service bluetooth.service 2>/dev/null || true
+        fi
+      ) >/dev/null 2>&1 &
+      exit 0
+    fi
+
+    # 4. Woke via Power button! Restore display & inputs IMMEDIATELY
+    hyprctl dispatch 'hl.dsp.dpms({ action = "on" })' >/dev/null 2>&1 || true
+    (( cur_bl < 3 )) && cur_bl=10
+    set_sysfs "$BL_PATH" "$cur_bl"
+    set_sysfs "$KBD_PATH" "$cur_kbd"
+    set_input_inhibit "keyd virtual keyboard" 0
+    set_input_inhibit "gpio-keys" 0
+    set_input_inhibit "q100-touchscreen" 0
+    [ ! -f "$TP_OFF_FILE" ] && set_input_inhibit "q100-keypad-touchpad" 0
+
+    bat=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || echo "?")
+    st=$(cat /sys/class/power_supply/battery/status 2>/dev/null || echo "")
+    osd "Q100 Wake (s2idle)" "BAT ${bat}% (${st})"
+
+    # Background restore of Wi-Fi normal mode, USB NCM gadget & Bluetooth so wake feels instantaneous
+    # Close fd 9 so the background job does not hold SLEEP_LOCK
+    (
+      exec 9>&-
+      set_wlan_suspend_mode 0
+      set_wifi_ps off
+      rebind_usb_gadget
+      if [ "$bt_was_active" = "1" ]; then
+        sudo -n systemctl start q25-bt-vhci.service bluetooth.service 2>/dev/null || true
+      fi
+    ) >/dev/null 2>&1 &
+
+    # Hold SLEEP_LOCK briefly so the waking XF86PowerOff key event does not re-trigger sleep
+    sleep 0.8
+    ;;
+  standby-toggle)
+    # Non-s2idle enhanced low-power standby (keeps SSH/downloads alive while screen is off)
+    exec 9>"$SLEEP_LOCK"
+    flock -n 9 || exit 0
+    if [ -f "$STATE_FILE" ]; then
+      # shellcheck disable=SC1090
+      source "$STATE_FILE" || true
+      rm -f "$STATE_FILE"
+      hyprctl dispatch 'hl.dsp.dpms({ action = "on" })' >/dev/null 2>&1 || true
+      bl="${SAVED_BL:-14}"; (( bl < 3 )) && bl=10
+      set_sysfs "$BL_PATH" "$bl"
+      set_sysfs "$KBD_PATH" "${SAVED_KBD:-1}"
+      set_input_inhibit "keyd virtual keyboard" 0
+      set_input_inhibit "gpio-keys" 0
+      set_input_inhibit "q100-touchscreen" 0
+      [ ! -f "$TP_OFF_FILE" ] && set_input_inhibit "q100-keypad-touchpad" 0
+      set_extra_cpus 1
+      set_cpu_gov schedutil
+      set_gpu_max "$GPU_MAX_FREQ"
+      set_wlan_suspend_mode 0
+      set_wifi_ps off
+      (
+        exec 9>&-
+        rebind_usb_gadget
+      ) >/dev/null 2>&1 &
       bat=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || echo "?")
       st=$(cat /sys/class/power_supply/battery/status 2>/dev/null || echo "")
       osd "Q100 Wake" "BAT ${bat}% (${st})"
     else
-      # ENTER LOW-POWER STANDBY
       cur_bl=$(cat "$BL_PATH" 2>/dev/null || echo 14)
       cur_kbd=$(cat "$KBD_PATH" 2>/dev/null || echo 1)
       printf 'SAVED_BL=%s\nSAVED_KBD=%s\n' "$cur_bl" "$cur_kbd" > "$STATE_FILE"
       set_sysfs "$KBD_PATH" 0
-      # Inhibit touch & keypad touchpad at kernel input level to avoid pocket touches
-      set_input_inhibit "q100-touchscreen" 1
-      set_input_inhibit "q100-keypad-touchpad" 1
       set_sysfs "$BL_PATH" 0
       hyprctl dispatch 'hl.dsp.dpms({ action = "off" })' >/dev/null 2>&1 || true
+      set_input_inhibit "q100-touchscreen" 1
+      set_input_inhibit "q100-keypad-touchpad" 1
+      set_input_inhibit "keyd virtual keyboard" 1
+      set_input_inhibit "gpio-keys" 1
       set_cpu_gov powersave
+      set_gpu_max "$GPU_MIN_FREQ"
       set_wifi_ps on
+      set_extra_cpus 0
     fi
     ;;
   ws-next)
@@ -189,7 +412,7 @@ PYEOF
     hyprctl dispatch "hl.dsp.window.move({ workspace = $next })" >/dev/null 2>&1 || true
     ;;
   *)
-    echo "Usage: $0 {vol-up|vol-down|vol-mute|bl-up|bl-down|kbd-toggle|torch-toggle|buzz [ms]|touchpad-toggle|sleep-toggle|ws-next|ws-prev|ws-move-next}" >&2
+    echo "Usage: $0 {vol-up|vol-down|vol-mute|bl-up|bl-down|kbd-toggle|torch-toggle|buzz [ms]|touchpad-toggle|sleep-toggle|standby-toggle|ws-next|ws-prev|ws-move-next}" >&2
     exit 1
     ;;
 esac
