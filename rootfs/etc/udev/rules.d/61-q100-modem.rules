@@ -1,0 +1,4 @@
+# Android-style partition links (used by vendor modem/NVRAM daemons)
+SUBSYSTEM=="block", KERNEL=="sdc[0-9]*", ENV{PARTNAME}=="?*", SYMLINK+="block/by-name/$env{PARTNAME}", SYMLINK+="block/platform/bootdevice/by-name/$env{PARTNAME}"
+KERNEL=="ttyC[0-9]*", MODE="0600"
+KERNEL=="ccci_*", MODE="0660"

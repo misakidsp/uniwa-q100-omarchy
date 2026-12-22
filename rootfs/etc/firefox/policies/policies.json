@@ -1,0 +1,57 @@
+{
+  "policies": {
+    "RequestedLocales": ["ja", "en-US"],
+    "DisableTelemetry": true,
+    "DisablePocket": true,
+    "DisableFirefoxStudies": true,
+    "DontCheckDefaultBrowser": true,
+    "NoDefaultBookmarks": true,
+    "OfferToSaveLogins": false,
+    "Preferences": {
+      "browser.compactmode.show": {
+        "Value": true,
+        "Status": "default"
+      },
+      "browser.uidensity": {
+        "Value": 1,
+        "Status": "default"
+      },
+      "browser.toolbars.bookmarks.visibility": {
+        "Value": "never",
+        "Status": "default"
+      },
+      "browser.tabs.inTitlebar": {
+        "Value": 1,
+        "Status": "default"
+      },
+      "layout.css.prefers-color-scheme.content-override": {
+        "Value": 0,
+        "Status": "default"
+      },
+      "apz.gtk.kinetic_scroll.enabled": {
+        "Value": true,
+        "Status": "default"
+      },
+      "browser.gesture.pinch.in": {
+        "Value": "cmd_fullZoomReduce",
+        "Status": "default"
+      },
+      "browser.gesture.pinch.out": {
+        "Value": "cmd_fullZoomEnlarge",
+        "Status": "default"
+      },
+      "toolkit.legacyUserProfileCustomizations.stylesheets": {
+        "Value": true,
+        "Status": "default"
+      },
+      "browser.newtabpage.activity-stream.feeds.section.topstories": {
+        "Value": false,
+        "Status": "default"
+      },
+      "browser.aboutConfig.showWarning": {
+        "Value": false,
+        "Status": "default"
+      }
+    }
+  }
+}

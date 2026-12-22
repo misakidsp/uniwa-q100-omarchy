@@ -1,0 +1,39 @@
+# Build workspaces & generated images
+work/
+out/
+*.img
+*.simg
+*.cpio
+*.cpio.gz
+*.tar.xz
+*.tar.zst
+
+# Kernel / C build artifacts
+*.o
+*.ko
+*.ko.xz
+*.ko.zst
+*.mod
+*.mod.c
+*.mod.o
+*.cmd
+*.symvers
+*.order
+.tmp_versions/
+Module.symvers
+modules.order
+
+# Compiled user binaries & Arch packages (built from source by scripts)
+rootfs/usr/lib/q25/libprop_preload.so
+rootfs/usr/lib/q25/q25-wmt-init
+rootfs/usr/lib/q25/q25-bt-vhci
+packages/*/*.pkg.tar.*
+packages/*/src/
+packages/*/pkg/
+packages/*/*.tar.gz
+
+# Proprietary vendor blobs & personal secrets (NEVER commit)
+*.bin
+*.cfg
+*.nmconnection
+!rootfs/etc/NetworkManager/conf.d/*.conf

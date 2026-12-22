@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="platform", KERNEL=="11270000.ufs", ATTR{clkgate_enable}="0", ATTR{auto_hibern8}="0"

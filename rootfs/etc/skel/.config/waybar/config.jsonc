@@ -1,0 +1,43 @@
+{
+  "layer": "top",
+  "position": "top",
+  "height": 24,
+  "spacing": 6,
+  "modules-left": ["hyprland/workspaces"],
+  "modules-center": ["clock"],
+  "modules-right": ["network", "pulseaudio", "backlight", "battery"],
+  "hyprland/workspaces": {
+    "format": "{id}"
+  },
+  "clock": {
+    "format": "Q100 {:%H:%M}"
+  },
+  "network": {
+    "interface": "wlan0",
+    "format-wifi": "WiFi {signalStrength}%",
+    "format-ethernet": "USB",
+    "format-disconnected": "OFF",
+    "tooltip-format": "{ifname}: {essid} ({ipaddr})"
+  },
+  "pulseaudio": {
+    "format": "VOL {volume}%",
+    "format-muted": "MUTE",
+    "on-click": "pactl set-sink-mute @DEFAULT_SINK@ toggle",
+    "scroll-step": 5
+  },
+  "backlight": {
+    "format": "BL {percent}%",
+    "scroll-step": 5
+  },
+  "battery": {
+    "bat": "battery",
+    "states": {
+      "warning": 25,
+      "critical": 12
+    },
+    "format": "BAT {capacity}%",
+    "format-charging": "CHG {capacity}%",
+    "format-plugged": "AC {capacity}%",
+    "format-full": "FULL 100%"
+  }
+}

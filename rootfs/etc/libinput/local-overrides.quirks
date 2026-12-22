@@ -1,0 +1,13 @@
+# UNIWA Q100: Mark the physical QWERTY keyboard (remapped via keyd virtual keyboard)
+# as an internal keyboard so libinput enables Disable-While-Typing (DWT) on the
+# capacitive keypad touchpad (q100-keypad-touchpad).
+
+[UNIWA Q100 keyd virtual keyboard]
+MatchUdevType=keyboard
+MatchName=keyd virtual keyboard
+AttrKeyboardIntegration=internal
+
+[UNIWA Q100 matrix keypad]
+MatchUdevType=keyboard
+MatchName=matrix-keypad
+AttrKeyboardIntegration=internal

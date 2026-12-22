@@ -1,0 +1,86 @@
+# UNIWA Q100 x Omarchy (Arch Linux ARM aarch64) complete package set
+# --- Base system & storage
+base
+archlinuxarm-keyring
+sudo
+busybox
+e2fsprogs
+btrfs-progs
+exfatprogs
+dosfstools
+snapper
+zram-generator
+polkit
+openssh
+bash-completion
+# --- Networking & Cellular / Bluetooth
+networkmanager
+modemmanager
+wpa_supplicant
+wireless-regdb
+bluez
+bluez-utils
+iw
+iproute2
+inetutils
+curl
+dnsmasq
+wget
+# --- Audio (PipeWire)
+pipewire
+pipewire-alsa
+pipewire-pulse
+wireplumber
+alsa-utils
+# --- Wayland / Hyprland / Omarchy desktop stack
+hyprland
+waybar
+foot
+fuzzel
+mako
+swaybg
+seatd
+greetd
+xdg-desktop-portal-hyprland
+xdg-desktop-portal-gtk
+xdg-user-dirs
+brightnessctl
+mesa
+mesa-utils
+vulkan-icd-loader
+# --- Japanese IME & Fonts
+fcitx5
+fcitx5-configtool
+fcitx5-gtk
+fcitx5-qt
+ttf-jetbrains-mono-nerd
+noto-fonts
+noto-fonts-cjk
+noto-fonts-emoji
+# --- Browsers
+firefox
+firefox-i18n-ja
+qutebrowser
+python-adblock
+# --- CLI & diagnostics
+neovim
+btop
+htop
+fastfetch
+git
+tmux
+ripgrep
+fd
+jq
+fzf
+fish
+python
+rsync
+i2c-tools
+usbutils
+evtest
+libinput
+keyd
+less
+which
+terminus-font
