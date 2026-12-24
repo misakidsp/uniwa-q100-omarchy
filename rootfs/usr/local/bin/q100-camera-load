@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Ensure smi_common_disp never runtime-suspends under ovl0
+[ -w /sys/bus/platform/devices/14002000.smi/power/control ] && \
+    echo on > /sys/bus/platform/devices/14002000.smi/power/control || true
+
+modprobe videobuf2-dma-contig || true
+modprobe videobuf2-v4l2 || true
+
+KO_DIR=/usr/local/lib/q100-camera
+for m in q100cam_wl28661d q100cam_imx q100cam_gc08a8 q100cam_seninf q100cam_isp6s; do
+    lsmod | grep -q "^${m} " || insmod "$KO_DIR/${m}.ko"
+done
+
+sleep 0.4
+for f in \
+    /sys/bus/platform/devices/1a004000.seninf-v4l2/active_cam \
+    /sys/bus/platform/devices/1a004000.seninf-v4l2/csi_port \
+    /sys/bus/platform/devices/1a004000.seninf-v4l2/src_port \
+    /sys/bus/platform/devices/1a004000.seninf-v4l2/lanes \
+    /sys/bus/i2c/devices/8-001a/mode \
+    /sys/bus/i2c/devices/8-001a/exposure \
+    /sys/bus/i2c/devices/8-001a/gain \
+    /sys/bus/i2c/devices/8-001a/test_pattern \
+    /sys/bus/i2c/devices/8-001a/focus \
+    /sys/bus/i2c/devices/4-0031/mode \
+    /sys/bus/i2c/devices/4-0031/exposure \
+    /sys/bus/i2c/devices/4-0031/gain \
+    /sys/bus/i2c/devices/4-0031/test_pattern \
+    /sys/class/leds/flashlight-torch/brightness; do
+    [ -e "$f" ] && chgrp video "$f" && chmod g+w "$f" || true
+done

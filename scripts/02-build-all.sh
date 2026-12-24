@@ -60,7 +60,11 @@ mkdir -p "$DEST"
 
 # Q100-specific drivers (BOE NV3051F panel, Hynitron TS+pad, AW88394 audio, SCV89602 charger, sensors, ST21NFC)
 "${MK[@]}" M="$REPO/drivers" modules
-find "$REPO/drivers" -name '*.ko' -exec install -m644 {} "$DEST/" \;
+find "$REPO/drivers" -maxdepth 2 -not -path "$REPO/drivers/camera/*" -name '*.ko' -exec install -m644 {} "$DEST/" \;
+
+# Q100 mainline ISP6s camera drivers (kept out of updates/q100 so early udevd never blocks;
+# loaded post-boot by q100-camera-load.service)
+"${MK[@]}" M="$REPO/drivers/camera" modules
 
 # Shared MT6789 drivers from zinwa-q25-linux (MT6358 gauge, CONNSYS Wi-Fi/BT, ECCCI/CCMNI LTE modem)
 "${MK[@]}" M="$Q25_DIR/drivers/power" modules
@@ -85,6 +89,14 @@ aarch64-linux-gnu-gcc -O2 -Wall -shared -fPIC -nostdlib -fno-stack-protector \
     "$Q25_DIR/src/libprop_preload.c" -o "$ROOT/usr/lib/q25/libprop_preload.so"
 aarch64-linux-gnu-gcc -O2 -Wall "$Q25_DIR/src/q25-wmt-init.c" -o "$ROOT/usr/lib/q25/q25-wmt-init"
 aarch64-linux-gnu-gcc -O2 -Wall "$Q25_DIR/src/q25-bt-vhci.c" -o "$ROOT/usr/lib/q25/q25-bt-vhci"
+
+# Compile Q100 camera software ISP library and install native camera app & modules
+install -d "$ROOT/usr/local/lib/q100-camera" "$ROOT/usr/local/bin"
+find "$REPO/drivers/camera" -maxdepth 1 -name 'q100cam_*.ko' -exec install -m644 {} "$ROOT/usr/local/lib/q100-camera/" \;
+aarch64-linux-gnu-strip --strip-debug "$ROOT/usr/local/lib/q100-camera"/*.ko 2>/dev/null || true
+aarch64-linux-gnu-gcc -O3 -Wall -Wextra -shared -fPIC \
+    "$REPO/apps/q100-camera/libq100isp.c" -o "$ROOT/usr/local/lib/libq100isp.so" -lm
+install -m755 "$REPO/apps/q100-camera/q100-camera" "$ROOT/usr/local/bin/q100-camera"
 
 for f in q25-firstboot q25-boot-ok; do
     [ -f "$Q25_DIR/rootfs/usr/lib/q25/$f" ] && install -m755 "$Q25_DIR/rootfs/usr/lib/q25/$f" "$ROOT/usr/lib/q25/$f"
@@ -159,6 +171,7 @@ in_root systemctl enable \
     q25-usb-gadget.service q25-firstboot.service q25-boot-ok.service \
     q25-android.service q25-connsys.service q25-bt-vhci.service \
     q100-wlan-quiet.service \
+    q100-camera-load.service \
     q25-ccci@ccci_mdinit.service >/dev/null
 in_root systemctl set-default graphical.target >/dev/null
 in_root systemctl mask systemd-networkd.service systemd-networkd-wait-online.service >/dev/null 2>&1 || true

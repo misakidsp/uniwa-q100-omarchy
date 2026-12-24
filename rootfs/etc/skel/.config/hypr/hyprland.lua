@@ -148,3 +148,6 @@ hl.bind("SHIFT + XF86Tools",         hl.dsp.exec_cmd("/usr/local/bin/q100-hwctl 
 hl.bind(mainMod .. " + XF86Tools",   hl.dsp.exec_cmd("/usr/local/bin/q100-hwctl ws-move-next"))
 hl.bind("XF86Launch5",               hl.dsp.focus({ workspace = 1 }))
 hl.bind(mainMod .. " + XF86Launch5", hl.dsp.window.move({ workspace = 1 }))
+
+-- Q100 Native Mainline Camera (Rear IMX298 + VCM AF / Front GC08A8): SUPER + SHIFT + C
+hl.bind(mainMod .. " + SHIFT + C", hl.dsp.exec_cmd("/usr/local/bin/q100-camera"))

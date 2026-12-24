@@ -274,9 +274,12 @@ PYEOF
     fi
     sleep 0.6
 
-    # 3. Enter kernel s2idle; stay asleep until Power button IRQ increments
+    # 3. Enter kernel s2idle; stay asleep until Power button IRQ increments.
+    #    On transient bursts (e.g. Wi-Fi scan / LTE paging), back off briefly while
+    #    polling Power IRQ instead of permanently abandoning s2idle into standby.
     bounces=0
     fallback=0
+    woke_by_power=0
     while true; do
       pwr_before=$(get_pwr_irq_count)
       t0=$(date +%s)
@@ -287,15 +290,27 @@ PYEOF
       t1=$(date +%s)
       pwr_after=$(get_pwr_irq_count)
       if (( pwr_after > pwr_before )); then
+        woke_by_power=1
         break
       fi
       if (( t1 - t0 < 2 )); then
         bounces=$(( bounces + 1 ))
-        if (( bounces >= 8 )); then
-          fallback=1
-          break
+        if (( bounces >= 6 )); then
+          # Wait up to 4s for transient scan/DHCP/paging burst to settle, checking Power every 0.2s
+          for _ in $(seq 1 20); do
+            sleep 0.2
+            if (( $(get_pwr_irq_count) > pwr_before )); then
+              woke_by_power=1
+              break
+            fi
+          done
+          [ "$woke_by_power" = "1" ] && break
+          bounces=0
+          set_wifi_ps on
+          set_wlan_suspend_mode 1
+        else
+          sleep 0.3
         fi
-        sleep 0.3
       else
         bounces=0
         sleep 0.2

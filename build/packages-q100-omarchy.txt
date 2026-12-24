@@ -58,11 +58,12 @@ ttf-jetbrains-mono-nerd
 noto-fonts
 noto-fonts-cjk
 noto-fonts-emoji
-# --- Browsers
+# --- Browsers & Camera UI
 firefox
 firefox-i18n-ja
 qutebrowser
 python-adblock
+python-pyqt6
 # --- CLI & diagnostics
 neovim
 btop

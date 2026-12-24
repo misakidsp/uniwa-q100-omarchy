@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Q100 Camera
+Comment=Native Mainline Camera (Rear IMX298 / Front GC08A8)
+Exec=/usr/local/bin/q100-camera
+Icon=camera-photo
+Terminal=false
+Type=Application
+Categories=AudioVideo;Photography;

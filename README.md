@@ -38,7 +38,8 @@ Open-source mainline Linux bring-up and reproducible build scripts for running *
 | **NFC** | `ST21NFC` (`i2c3 @ 0x08`, MT6366 `XO_NFC` enabled) | Working | `/dev/st21nfc` NCI `CORE_RESET_NTF` verified |
 | **Sensors (IIO)** | `QMI8658C` (SPI2 6-axis IMU), `MMC5603` (Mag), `STK6A7x` (ALS/PS) | Working | Combined `q100_sensors` IIO module |
 | **Torch LED / Vibrator** | `SGM3140` (`GPIO 157`) / `mt6366_vibr_reg` | Working | `Super + G` torch toggle; `q100-hwctl buzz [ms]` haptics |
-| **Cameras / Fingerprint** | MT6789 CAMSYS / FocalTech TEE | Unsupported | No mainline ISP driver / TEE-only sensor |
+| **Cameras (Rear & Front)** | Rear Sony `IMX298` + `DW9714/CN3927` VCM AF & Front `GC08A8` 8MP (`SENINF` + `CAMSV2` + `libq100isp`) | Testing | 100% Mainline ISP-bypass raw capture (zero proprietary ISP blobs); native `q100-camera` app (`Super + Shift + C`) with live viewfinder, tap-to-focus CDAF, manual focus, AE/AWB, torch, JPEG capture & in-app gallery |
+| **Fingerprint** | FocalTech TEE | Unsupported | TrustZone-only sensor |
 | **Deep Sleep (`s2idle`)** | Linux `freeze` (`mtk-pmic-keys` wake) | Testing | Short-press Power enters kernel `s2idle` (auto-rebinds USB NCM, toggles Wi-Fi PS & BTIF, falls back to enhanced standby if blocked); `q100-hwctl standby-toggle` for screen-off standby |
 | **VoLTE / IMS** | MT6789 IMS voice | Unsupported | Data (4G LTE) works via `ModemManager` |
 
@@ -56,7 +57,9 @@ Open-source mainline Linux bring-up and reproducible build scripts for running *
 │   ├── audio/                            # MT6789 AFE + Dual AW88394 speakers & AMIC
 │   ├── power/q100_scv89602_charger.c     # SCV89602D charger
 │   ├── sensors/q100_sensors.c            # MMC5603 + STK6A7x + QMI8658C (IIO)
-│   └── nfc/st21nfc.c                     # ST21NFC with MT6366 XO_NFC clock enable + retry
+│   ├── nfc/st21nfc.c                     # ST21NFC with MT6366 XO_NFC clock enable + retry
+│   └── camera/                           # MT6789 ISP6s SENINF + CAMSV2 + WL28661D + IMX298/VCM + GC08A8
+├── apps/q100-camera/                     # Fast C software ISP (libq100isp.c) + PyQt6 camera app (q100-camera)
 ├── packages/modemmanager-q100/           # ModemManager 1.24.2 mtk-ccci plugin (PAP/CHAP + IPv4 EIF)
 ├── rootfs/                               # Arch Linux ARM / Hyprland / keyd / systemd config overlay
 ├── build/                                # Package list & pacman build config
@@ -137,6 +140,7 @@ The **Side Custom Button (`GPIO 69`)** acts as **`SUPER`**, while the front **Ho
 | **`Super + Return`** | Open terminal (`foot`) |
 | **`Super + Space`** | Open app launcher (`fuzzel`) |
 | **`Super + Q`** / **`Super + Shift + B`** | Launch `qutebrowser` / `Firefox` |
+| **`Super + Shift + C`** | Launch `Q100 Camera` (`Space` shoot, `Tap`/`A` AF, `,`/`.` manual focus, `F` flip, `T` torch, `R` rotate, `G` gallery) |
 | **`Super + W`** | Close active window |
 | **`Super + D`** | Toggle capacitive touchpad ON/OFF |
 | **`Super + G`** | Toggle rear torch LED ON/OFF |

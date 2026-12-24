@@ -1,0 +1,11 @@
+[Unit]
+Description=Load UNIWA Q100 Mainline ISP6s Camera Drivers
+After=multi-user.target systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/q100-camera-load
+
+[Install]
+WantedBy=multi-user.target

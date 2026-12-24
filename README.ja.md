@@ -38,7 +38,8 @@
 | **NFC** | `ST21NFC` (`i2c3 @ 0x08`, MT6366 `XO_NFC` 有効化) | 動作 | `/dev/st21nfc` NCI 応答確認済み |
 | **センサー群 (IIO)** | `QMI8658C` (SPI2 6軸IMU), `MMC5603` (地磁気), `STK6A7x` (照度/近接) | 動作 | `q100_sensors` で一括 IIO 登録 |
 | **トーチ LED / バイブ** | `SGM3140` (`GPIO157`) / `mt6366_vibr_reg` | 動作 | `Super + G` トーチ切替、`q100-hwctl buzz` |
-| **カメラ / 指紋** | MT6789 CAMSYS / FocalTech TEE | 非対応 | メインライン非対応 / TrustZone 専用 |
+| **カメラ（背面・前面）** | 背面 Sony `IMX298` + `DW9714/CN3927` VCM AF / 前面 `GC08A8` 8MP (`SENINF` + `CAMSV2` + `libq100isp`) | テスト中 | メインライン 100%（プロプライエタリ ISP バイナリ不使用）。`Super + Shift + C` で `q100-camera` 起動（リアルタイムプレビュー、タップ AF / マニュアルフォーカス、AE/AWB、トーチ、JPEG 撮影＆ギャラリー） |
+| **指紋センサー** | FocalTech TEE | 非対応 | TrustZone 専用 |
 | **Deep Sleep (`s2idle`)** | Linux `freeze` (`mtk-pmic-keys` 復帰) | テスト中 | 電源短押しでカーネル `s2idle` に突入（復帰時 USB NCM 自動再バインド・Wi-Fi PS/BTIF 制御・不可時は疑似省電力へ自動フォールバック）。画面 OFF 維持は `q100-hwctl standby-toggle` |
 | **VoLTE / IMS** | MT6789 IMS 音声通話 | 未対応 | 4G LTE データ通信は `ModemManager` で動作 |
 
@@ -96,6 +97,7 @@ sudo Q100_USER=youruser Q100_PASS=yourpass SSH_PUBKEY=~/.ssh/id_ed25519.pub \
 | **`Sym + Space`** | 日本語入力（IME）ON/OFF 切替 |
 | **`Super + Return`** / **`Super + Space`** | ターミナル（`foot`） / ランチャー（`fuzzel`） |
 | **`Super + Q`** / **`Super + Shift + B`** | `qutebrowser` / `Firefox` 起動 |
+| **`Super + Shift + C`** | `Q100 Camera` 起動（`Space` 撮影、`タップ`/`A` AF、`,`/`.`: MF、`F` 切替、`T` トーチ、`R` 回転、`G` ギャラリー） |
 | **`Super + W`** | アクティブウィンドウを閉じる |
 | **`Super + D`** | 静電タッチパッド手動 ON/OFF |
 | **`Super + G`** | 背面トーチ LED ON/OFF |

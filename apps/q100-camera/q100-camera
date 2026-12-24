@@ -1,0 +1,796 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""
+Q100 Camera - Native Mainline Linux Camera App for UNIWA Q100 (720x672).
+
+Features:
+  - Smooth live viewfinder via MT6789 ISP6s SENINF + CAMSV2 + libq100isp.so
+  - Rear Camera (Sony IMX298 + DW9714/CN3927 VCM AF) & Front Camera (GC08A8 8MP)
+  - 2-stage Contrast-Detection Auto-Focus (tap anywhere on preview or press A)
+  - Manual focus (,/. or [/]), Real-time AE + highlight-safe AWB
+  - Persistent per-camera rotation & focus config (~/.config/q100-camera.json)
+  - Full-resolution JPEG photo capture to ~/Pictures/Q100_*.jpg + in-app Gallery
+
+Shortcuts:
+  Space / Enter : Take photo
+  A / Tap View  : Auto-Focus (Rear VCM CDAF)
+  , / . ([ / ]) : Manual Focus Far / Near (0..1023)
+  F             : Flip Rear / Front camera
+  T             : Toggle Rear LED Torch
+  R             : Rotate 90 deg (auto-saved per camera)
+  K / J         : Brightness (EV) Up / Down
+  G             : Toggle Quick Gallery (H/L or Arrows browse, Backspace delete)
+  Esc / Q       : Exit Gallery or Quit (cleanly powers down camera)
+"""
+
+import ctypes
+import datetime
+import glob
+import json
+import os
+import sys
+import threading
+import time
+
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject, QRect
+from PyQt6.QtGui import QColor, QFont, QImage, QKeyEvent, QPainter, QPen, QPixmap
+from PyQt6.QtWidgets import (
+    QApplication,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+SENINF_SYS = "/sys/bus/platform/devices/1a004000.seninf-v4l2"
+CAM0_SYS = "/sys/bus/i2c/devices/8-001a"
+CAM1_SYS = "/sys/bus/i2c/devices/4-0031"
+TORCH_SYS = "/sys/class/leds/flashlight-torch/brightness"
+PICTURES_DIR = os.path.expanduser("~/Pictures")
+CONFIG_PATH = os.path.expanduser("~/.config/q100-camera.json")
+
+CAMS = {
+    0: {
+        "name": "REAR IMX298",
+        "w": 2328,
+        "h": 1748,
+        "rot": 0,
+        "mirror": 0,
+        "sys": CAM0_SYS,
+        "min_exp": 16,
+        "max_exp": 1760,
+        "min_gain": 0,
+        "max_gain": 448,
+        "sony": True,
+        "has_af": True,
+    },
+    1: {
+        "name": "FRONT GC08A8",
+        "w": 3264,
+        "h": 2448,
+        "rot": 0,
+        "mirror": 1,
+        "sys": CAM1_SYS,
+        "min_exp": 16,
+        "max_exp": 2480,
+        "min_gain": 0x0400,
+        "max_gain": 0x3800,
+        "sony": False,
+        "has_af": False,
+    },
+}
+
+
+def load_config():
+    cfg = {"rot": {"0": CAMS[0]["rot"], "1": CAMS[1]["rot"]}, "focus": 280}
+    try:
+        with open(CONFIG_PATH, "r") as f:
+            data = json.load(f)
+        if isinstance(data.get("rot"), dict):
+            for k in ("0", "1"):
+                if k in data["rot"]:
+                    cfg["rot"][k] = int(data["rot"][k]) % 360
+        if "focus" in data:
+            cfg["focus"] = max(0, min(1023, int(data["focus"])))
+    except (OSError, ValueError, TypeError):
+        pass
+    return cfg
+
+
+def save_config(rot_map, focus_pos):
+    try:
+        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+        with open(CONFIG_PATH, "w") as f:
+            json.dump(
+                {"rot": {"0": rot_map[0], "1": rot_map[1]}, "focus": int(focus_pos)},
+                f,
+                indent=2,
+            )
+    except OSError:
+        pass
+
+
+def write_sys(path, val):
+    try:
+        with open(path, "w") as f:
+            f.write(f"{val}\n")
+        return True
+    except OSError:
+        return False
+
+
+def find_camsv_dev():
+    for i in range(4):
+        dev = f"/dev/video{i}"
+        name_p = f"/sys/class/video4linux/video{i}/name"
+        if os.path.exists(name_p):
+            try:
+                if "q100-camsv-raw" in open(name_p).read():
+                    return dev
+            except OSError:
+                pass
+    return "/dev/video0"
+
+
+def load_isp_lib():
+    for p in ("/usr/local/lib/libq100isp.so", os.path.join(os.path.dirname(__file__), "libq100isp.so")):
+        if os.path.exists(p):
+            lib = ctypes.CDLL(p)
+            lib.q100_cam_open.argtypes = [ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32]
+            lib.q100_cam_open.restype = ctypes.c_void_p
+            lib.q100_cam_close.argtypes = [ctypes.c_void_p]
+            lib.q100_cam_close.restype = None
+            lib.q100_cam_grab_rgb.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            lib.q100_cam_grab_rgb.restype = ctypes.c_int
+            lib.q100_focus_score.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_float,
+                ctypes.c_float,
+                ctypes.c_float,
+            ]
+            lib.q100_focus_score.restype = ctypes.c_float
+            return lib
+    raise RuntimeError("libq100isp.so not found")
+
+
+class ViewfinderLabel(QLabel):
+    tapped = pyqtSignal(float, float)
+
+    def __init__(self, text=""):
+        super().__init__(text)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setStyleSheet("background-color: #000000; color: #9aa7b4;")
+        self.setMinimumSize(320, 320)
+        self._img_rect = QRect()
+        self._af_box = None  # (cx, cy, state: "seeking" | "locked")
+
+    def set_af_box(self, cx, cy, state):
+        self._af_box = (cx, cy, state) if state else None
+        self.update()
+
+    def set_frame_pixmap(self, pix: QPixmap):
+        scaled = pix.scaled(
+            self.size(),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.FastTransformation,
+        )
+        x = (self.width() - scaled.width()) // 2
+        y = (self.height() - scaled.height()) // 2
+        self._img_rect = QRect(x, y, scaled.width(), scaled.height())
+        self.setPixmap(scaled)
+
+    def mousePressEvent(self, event):
+        if self._img_rect.isValid() and self._img_rect.width() > 0 and self._img_rect.height() > 0:
+            p = event.position()
+            cx = (p.x() - self._img_rect.x()) / self._img_rect.width()
+            cy = (p.y() - self._img_rect.y()) / self._img_rect.height()
+            if 0.0 <= cx <= 1.0 and 0.0 <= cy <= 1.0:
+                self.tapped.emit(max(0.12, min(0.88, cx)), max(0.12, min(0.88, cy)))
+        super().mousePressEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._af_box and self._img_rect.isValid():
+            cx, cy, state = self._af_box
+            painter = QPainter(self)
+            color = QColor("#ffd54f") if state == "seeking" else QColor("#4cff88")
+            pen = QPen(color, 2)
+            painter.setPen(pen)
+            box = int(min(self._img_rect.width(), self._img_rect.height()) * 0.22)
+            px = int(self._img_rect.x() + cx * self._img_rect.width() - box / 2)
+            py = int(self._img_rect.y() + cy * self._img_rect.height() - box / 2)
+            painter.drawRect(px, py, box, box)
+            painter.end()
+
+
+class CamSignals(QObject):
+    frame_ready = pyqtSignal(QImage, float, float, int)
+    photo_saved = pyqtSignal(str)
+    status_msg = pyqtSignal(str)
+    af_state = pyqtSignal(float, float, str, int)
+
+
+class CameraWorker(threading.Thread):
+    def __init__(self, lib, signals, cfg):
+        super().__init__(daemon=True)
+        self.lib = lib
+        self.signals = signals
+        self.lock = threading.Lock()
+        self.running = True
+        self.cam_idx = 0
+        self.rot_override = {0: cfg["rot"]["0"], 1: cfg["rot"]["1"]}
+        self.focus_pos = cfg["focus"]
+        self.ev_bias = 0.0
+        self.want_switch = False
+        self.want_photo = False
+        self.want_af = None  # (cx, cy) or None
+        self.paused = False
+        self.ctx = None
+        # AE state
+        self.cur_exp = 900.0
+        self.cur_gain = 2.0
+
+    def request_switch(self):
+        with self.lock:
+            self.cam_idx = 1 - self.cam_idx
+            self.want_switch = True
+            self.want_af = None
+
+    def request_photo(self):
+        with self.lock:
+            self.want_photo = True
+
+    def request_af(self, cx=0.5, cy=0.5):
+        with self.lock:
+            if not CAMS[self.cam_idx]["has_af"]:
+                return False
+            self.want_af = (cx, cy)
+            return True
+
+    def adjust_focus(self, delta):
+        with self.lock:
+            if not CAMS[self.cam_idx]["has_af"]:
+                return None
+            self.focus_pos = max(0, min(1023, self.focus_pos + delta))
+            pos = self.focus_pos
+            rot_copy = dict(self.rot_override)
+        write_sys(f"{CAM0_SYS}/focus", pos)
+        save_config(rot_copy, pos)
+        return pos
+
+    def rotate_next(self):
+        with self.lock:
+            self.rot_override[self.cam_idx] = (self.rot_override[self.cam_idx] + 90) % 360
+            rot = self.rot_override[self.cam_idx]
+            rot_copy = dict(self.rot_override)
+            pos = self.focus_pos
+        save_config(rot_copy, pos)
+        return rot
+
+    def adjust_ev(self, delta):
+        with self.lock:
+            self.ev_bias = max(-2.0, min(2.0, self.ev_bias + delta))
+            return self.ev_bias
+
+    def set_paused(self, paused: bool):
+        with self.lock:
+            self.paused = paused
+
+    def stop(self):
+        self.running = False
+
+    def _apply_ae(self, cam, mean_luma):
+        target = 155.0 * (2.0 ** (self.ev_bias * 0.5))
+        if mean_luma < 1.0:
+            mean_luma = 1.0
+        ratio = target / mean_luma
+        if 0.86 <= ratio <= 1.16:
+            return
+        step_ratio = 1.0 + (ratio - 1.0) * 0.35
+        step_ratio = max(0.65, min(1.55, step_ratio))
+        total = self.cur_exp * self.cur_gain * step_ratio
+        min_tot = cam["min_exp"] * 1.0
+        max_tot = cam["max_exp"] * 10.0
+        total = max(min_tot, min(max_tot, total))
+
+        if total <= cam["max_exp"]:
+            self.cur_exp = total
+            self.cur_gain = 1.0
+        else:
+            self.cur_exp = float(cam["max_exp"])
+            self.cur_gain = total / self.cur_exp
+
+        exp_i = int(max(cam["min_exp"], min(cam["max_exp"], self.cur_exp)))
+        if cam["sony"]:
+            g_reg = int(512.0 - 512.0 / max(1.0, self.cur_gain))
+            g_reg = max(cam["min_gain"], min(cam["max_gain"], g_reg))
+        else:
+            g_reg = int(self.cur_gain * 1024.0)
+            g_reg = max(cam["min_gain"], min(cam["max_gain"], g_reg))
+
+        write_sys(f"{cam['sys']}/exposure", exp_i)
+        write_sys(f"{cam['sys']}/gain", g_reg)
+
+    def _open_cam(self, idx):
+        cam = CAMS[idx]
+        self.signals.status_msg.emit(f"Opening {cam['name']}...")
+        write_sys(f"{SENINF_SYS}/active_cam", idx)
+        if idx == 0:
+            write_sys(f"{CAM0_SYS}/mode", 0)
+            write_sys(f"{CAM0_SYS}/focus", self.focus_pos)
+        else:
+            write_sys(f"{CAM1_SYS}/mode", 1)
+
+        self.cur_exp = min(1000.0, float(cam["max_exp"]))
+        self.cur_gain = 3.0
+        if cam["sony"]:
+            write_sys(f"{cam['sys']}/exposure", int(self.cur_exp))
+            write_sys(f"{cam['sys']}/gain", int(512.0 - 512.0 / self.cur_gain))
+        else:
+            write_sys(f"{cam['sys']}/exposure", int(self.cur_exp))
+            write_sys(f"{cam['sys']}/gain", int(self.cur_gain * 1024.0))
+
+        dev = find_camsv_dev().encode()
+        ctx = self.lib.q100_cam_open(dev, cam["w"], cam["h"])
+        if not ctx:
+            self.signals.status_msg.emit(f"Failed to open {cam['name']} on {dev.decode()}")
+            return None
+        self.signals.status_msg.emit(f"{cam['name']} ready")
+        return ctx
+
+    def _run_cdaf(self, cam, rot, prev_buf, luma, ow, oh, cx, cy):
+        """Fast 2-stage coarse-to-fine Contrast-Detection Auto-Focus on Rear VCM."""
+        self.signals.af_state.emit(cx, cy, "seeking", self.focus_pos)
+        self.signals.status_msg.emit("Focusing...")
+
+        def eval_pos(pos):
+            pos = max(0, min(1023, int(pos)))
+            write_sys(f"{CAM0_SYS}/focus", pos)
+            # 1 settle frame + 1 measured frame (~65 ms total)
+            for k in range(2):
+                if not self.running:
+                    return -1.0
+                rc = self.lib.q100_cam_grab_rgb(
+                    self.ctx, prev_buf, 2, rot, cam["mirror"],
+                    ctypes.byref(luma), ctypes.byref(ow), ctypes.byref(oh),
+                )
+                if rc != 0:
+                    return -1.0
+                if k == 1:
+                    qimg = QImage(
+                        bytes(prev_buf[: ow.value * oh.value * 3]),
+                        ow.value, oh.value, ow.value * 3,
+                        QImage.Format.Format_RGB888,
+                    ).copy()
+                    self.signals.frame_ready.emit(qimg, 15.0, luma.value, pos)
+            return float(self.lib.q100_focus_score(prev_buf, ow.value, oh.value, cx, cy, 0.32))
+
+        # Stage 1: coarse sweep across infinity -> macro
+        coarse = (100, 200, 300, 400, 500, 620, 740, 880)
+        best_pos = self.focus_pos
+        best_score = -1.0
+        for p in coarse:
+            if not self.running:
+                return
+            sc = eval_pos(p)
+            if sc > best_score:
+                best_score = sc
+                best_pos = p
+
+        # Stage 2: fine refinement around best coarse peak
+        fine = sorted({max(0, min(1023, best_pos + d)) for d in (-60, -30, 0, 30, 60)})
+        for p in fine:
+            if not self.running:
+                return
+            sc = eval_pos(p)
+            if sc > best_score:
+                best_score = sc
+                best_pos = p
+
+        write_sys(f"{CAM0_SYS}/focus", best_pos)
+        with self.lock:
+            self.focus_pos = best_pos
+            rot_copy = dict(self.rot_override)
+        save_config(rot_copy, best_pos)
+        self.signals.af_state.emit(cx, cy, "locked", best_pos)
+        self.signals.status_msg.emit(f"AF Locked: {best_pos} (score {best_score:.0f})")
+
+    def run(self):
+        os.makedirs(PICTURES_DIR, exist_ok=True)
+        with self.lock:
+            cur_idx = self.cam_idx
+            self.want_switch = False
+
+        self.ctx = self._open_cam(cur_idx)
+        prev_buf = (ctypes.c_uint8 * (1024 * 1024 * 3))()
+        full_buf = (ctypes.c_uint8 * (1800 * 1400 * 3))()
+        luma = ctypes.c_float(0.0)
+        ow = ctypes.c_uint32(0)
+        oh = ctypes.c_uint32(0)
+
+        t_last = time.monotonic()
+        fps = 0.0
+        frame_n = 0
+
+        while self.running:
+            with self.lock:
+                do_switch = self.want_switch
+                do_photo = self.want_photo
+                do_af = self.want_af
+                is_paused = self.paused
+                new_idx = self.cam_idx
+                rot = self.rot_override[cur_idx]
+                cur_focus = self.focus_pos
+                self.want_switch = False
+                self.want_photo = False
+                self.want_af = None
+
+            if do_switch:
+                if self.ctx:
+                    self.lib.q100_cam_close(self.ctx)
+                    self.ctx = None
+                cur_idx = new_idx
+                self.ctx = self._open_cam(cur_idx)
+                frame_n = 0
+                continue
+
+            if not self.ctx:
+                time.sleep(0.3)
+                continue
+
+            if is_paused:
+                time.sleep(0.08)
+                continue
+
+            cam = CAMS[cur_idx]
+            if do_af is not None and cam["has_af"]:
+                self._run_cdaf(cam, rot, prev_buf, luma, ow, oh, do_af[0], do_af[1])
+                t_last = time.monotonic()
+                continue
+
+            if do_photo:
+                rc = self.lib.q100_cam_grab_rgb(
+                    self.ctx, full_buf, 1, rot, cam["mirror"],
+                    ctypes.byref(luma), ctypes.byref(ow), ctypes.byref(oh),
+                )
+                if rc == 0 and ow.value > 0 and oh.value > 0:
+                    qimg = QImage(
+                        bytes(full_buf[: ow.value * oh.value * 3]),
+                        ow.value, oh.value, ow.value * 3,
+                        QImage.Format.Format_RGB888,
+                    ).copy()
+                    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                    tag = "rear" if cur_idx == 0 else "front"
+                    out_path = os.path.join(PICTURES_DIR, f"Q100_{ts}_{tag}.jpg")
+                    qimg.save(out_path, "JPEG", 94)
+                    self.signals.photo_saved.emit(out_path)
+                continue
+
+            rc = self.lib.q100_cam_grab_rgb(
+                self.ctx, prev_buf, 2, rot, cam["mirror"],
+                ctypes.byref(luma), ctypes.byref(ow), ctypes.byref(oh),
+            )
+            if rc != 0:
+                time.sleep(0.05)
+                continue
+
+            frame_n += 1
+            if frame_n % 3 == 0:
+                self._apply_ae(cam, luma.value)
+
+            now = time.monotonic()
+            dt = now - t_last
+            t_last = now
+            if dt > 0:
+                fps = fps * 0.8 + (1.0 / dt) * 0.2
+
+            qimg = QImage(
+                bytes(prev_buf[: ow.value * oh.value * 3]),
+                ow.value, oh.value, ow.value * 3,
+                QImage.Format.Format_RGB888,
+            ).copy()
+            self.signals.frame_ready.emit(qimg, fps, luma.value, cur_focus)
+
+        if self.ctx:
+            self.lib.q100_cam_close(self.ctx)
+            self.ctx = None
+
+
+class Q100CameraWindow(QMainWindow):
+    def __init__(self, lib):
+        super().__init__()
+        self.setWindowTitle("Q100 Camera")
+        self.setStyleSheet("background-color: #0b0d10; color: #e8edf2;")
+        self.torch_on = False
+        self.gallery_mode = False
+        self.gallery_files = []
+        self.gallery_idx = 0
+        self.cfg = load_config()
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # Top HUD bar
+        top = QHBoxLayout()
+        top.setContentsMargins(10, 6, 10, 4)
+        self.lbl_info = QLabel("REAR IMX298")
+        self.lbl_info.setFont(QFont("Sans", 11, QFont.Weight.Bold))
+        self.lbl_fps = QLabel("-- fps")
+        self.lbl_fps.setStyleSheet("color: #8fa3b8;")
+
+        mini_btn = (
+            "QPushButton { background: #1a222c; color: #cfd9e5; border: 1px solid #303d4d;"
+            " border-radius: 6px; padding: 3px 8px; font-size: 12px; font-weight: bold; }"
+            "QPushButton:pressed { background: #2c3a4a; }"
+        )
+        self.btn_rot = QPushButton("Rot (R)")
+        self.btn_rot.setStyleSheet(mini_btn)
+        self.btn_rot.clicked.connect(self.on_rotate)
+
+        top.addWidget(self.lbl_info)
+        top.addSpacing(8)
+        top.addWidget(self.btn_rot)
+        top.addStretch()
+        top.addWidget(self.lbl_fps)
+        root.addLayout(top)
+
+        # Viewfinder / Gallery canvas
+        self.view = ViewfinderLabel("Starting camera...")
+        self.view.tapped.connect(self.on_tap_focus)
+        root.addWidget(self.view, 1)
+
+        # Status toast
+        self.lbl_toast = QLabel("Space:Shoot | Tap/A:AF | ,/.:Focus | F:Flip | T:Torch | G:Gallery")
+        self.lbl_toast.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_toast.setStyleSheet("background-color: #141920; color: #a8c7fa; padding: 4px; font-size: 12px;")
+        root.addWidget(self.lbl_toast)
+
+        # Bottom touch-friendly control bar
+        bar = QHBoxLayout()
+        bar.setContentsMargins(10, 8, 10, 10)
+        bar.setSpacing(8)
+
+        btn_style = (
+            "QPushButton { background: #1e2630; color: #eef2f6; border: 1px solid #354252;"
+            " border-radius: 10px; padding: 10px 12px; font-size: 13px; font-weight: bold; }"
+            "QPushButton:pressed { background: #2f3d4d; }"
+        )
+        shoot_style = (
+            "QPushButton { background: #e8eef5; color: #0b0d10; border: 3px solid #6ba4ff;"
+            " border-radius: 22px; padding: 10px 22px; font-size: 15px; font-weight: bold; }"
+            "QPushButton:pressed { background: #b8d4ff; }"
+        )
+
+        self.btn_flip = QPushButton("Flip")
+        self.btn_flip.setStyleSheet(btn_style)
+        self.btn_flip.clicked.connect(self.on_flip)
+
+        self.btn_af = QPushButton("AF")
+        self.btn_af.setStyleSheet(btn_style)
+        self.btn_af.clicked.connect(self.on_af_center)
+
+        self.btn_shoot = QPushButton("SHOOT")
+        self.btn_shoot.setStyleSheet(shoot_style)
+        self.btn_shoot.clicked.connect(self.on_shoot)
+
+        self.btn_torch = QPushButton("Torch")
+        self.btn_torch.setStyleSheet(btn_style)
+        self.btn_torch.clicked.connect(self.on_torch)
+
+        self.btn_gal = QPushButton("Gal")
+        self.btn_gal.setStyleSheet(btn_style)
+        self.btn_gal.clicked.connect(self.on_toggle_gallery)
+
+        bar.addWidget(self.btn_flip)
+        bar.addWidget(self.btn_af)
+        bar.addStretch()
+        bar.addWidget(self.btn_shoot)
+        bar.addStretch()
+        bar.addWidget(self.btn_torch)
+        bar.addWidget(self.btn_gal)
+        root.addLayout(bar)
+
+        self.af_hide_timer = QTimer(self)
+        self.af_hide_timer.setSingleShot(True)
+        self.af_hide_timer.timeout.connect(lambda: self.view.set_af_box(0, 0, None))
+
+        self.signals = CamSignals()
+        self.signals.frame_ready.connect(self.on_frame)
+        self.signals.photo_saved.connect(self.on_photo_saved)
+        self.signals.status_msg.connect(self.on_status)
+        self.signals.af_state.connect(self.on_af_state)
+
+        self.worker = CameraWorker(lib, self.signals, self.cfg)
+        self.worker.start()
+
+    def on_frame(self, qimg: QImage, fps: float, luma: float, focus_pos: int):
+        if self.gallery_mode:
+            return
+        self.view.set_frame_pixmap(QPixmap.fromImage(qimg))
+        cam = CAMS[self.worker.cam_idx]
+        self.lbl_info.setText(cam["name"])
+        if cam["has_af"]:
+            self.lbl_fps.setText(f"{fps:.1f} fps | F:{focus_pos} | L:{luma:.0f}")
+        else:
+            self.lbl_fps.setText(f"{fps:.1f} fps | FF | L:{luma:.0f}")
+
+    def on_tap_focus(self, cx: float, cy: float):
+        if self.gallery_mode:
+            return
+        if not self.worker.request_af(cx, cy):
+            self.lbl_toast.setText("Front camera is fixed-focus")
+
+    def on_af_center(self):
+        if self.gallery_mode:
+            return
+        if not self.worker.request_af(0.5, 0.5):
+            self.lbl_toast.setText("Front camera is fixed-focus")
+
+    def on_af_state(self, cx: float, cy: float, state: str, focus_pos: int):
+        self.af_hide_timer.stop()
+        self.view.set_af_box(cx, cy, state)
+        if state == "locked":
+            self.af_hide_timer.start(1300)
+
+    def on_shoot(self):
+        if self.gallery_mode:
+            return
+        self.lbl_toast.setText("Capturing...")
+        self.view.setStyleSheet("background-color: #ffffff;")
+        QTimer.singleShot(90, lambda: self.view.setStyleSheet("background-color: #000000;"))
+        self.worker.request_photo()
+
+    def on_photo_saved(self, path: str):
+        self.lbl_toast.setText(f"Saved: {os.path.basename(path)}  (G: Gallery)")
+
+    def on_status(self, msg: str):
+        if not self.gallery_mode:
+            self.lbl_toast.setText(msg)
+
+    def on_flip(self):
+        if self.gallery_mode:
+            self.exit_gallery()
+        self.view.set_af_box(0, 0, None)
+        self.worker.request_switch()
+
+    def on_rotate(self):
+        if self.gallery_mode:
+            return
+        rot = self.worker.rotate_next()
+        self.lbl_toast.setText(f"Rotation saved: {rot}°")
+
+    def on_torch(self):
+        self.torch_on = not self.torch_on
+        write_sys(TORCH_SYS, 1 if self.torch_on else 0)
+        self.btn_torch.setText("Torch*" if self.torch_on else "Torch")
+
+    def _show_gallery_item(self):
+        if not self.gallery_files:
+            self.view.setPixmap(QPixmap())
+            self.view.setText("No Q100 photos in ~/Pictures")
+            self.lbl_info.setText("GALLERY (0/0)")
+            self.lbl_toast.setText("G / Esc: Return to camera")
+            return
+        self.gallery_idx = max(0, min(len(self.gallery_files) - 1, self.gallery_idx))
+        path = self.gallery_files[self.gallery_idx]
+        pix = QPixmap(path)
+        if not pix.isNull():
+            self.view.set_frame_pixmap(pix)
+        else:
+            self.view.setText(f"Cannot load {os.path.basename(path)}")
+        self.lbl_info.setText(f"GALLERY ({self.gallery_idx + 1}/{len(self.gallery_files)})")
+        self.lbl_fps.setText(f"{pix.width()}x{pix.height()}")
+        self.lbl_toast.setText(f"{os.path.basename(path)}  |  H/L: Browse  |  Del: Delete  |  G: Back")
+
+    def enter_gallery(self):
+        self.gallery_files = sorted(glob.glob(os.path.join(PICTURES_DIR, "Q100_*.jpg")), reverse=True)
+        self.gallery_idx = 0
+        self.gallery_mode = True
+        self.view.set_af_box(0, 0, None)
+        self.worker.set_paused(True)
+        self.btn_gal.setText("Back")
+        self._show_gallery_item()
+
+    def exit_gallery(self):
+        self.gallery_mode = False
+        self.worker.set_paused(False)
+        self.btn_gal.setText("Gal")
+        self.lbl_toast.setText("Space:Shoot | Tap/A:AF | ,/.:Focus | F:Flip | T:Torch | G:Gallery")
+
+    def on_toggle_gallery(self):
+        if self.gallery_mode:
+            self.exit_gallery()
+        else:
+            self.enter_gallery()
+
+    def keyPressEvent(self, event: QKeyEvent):
+        k = event.key()
+        if self.gallery_mode:
+            if k in (Qt.Key.Key_G, Qt.Key.Key_Escape):
+                self.exit_gallery()
+            elif k in (Qt.Key.Key_Left, Qt.Key.Key_H):
+                if self.gallery_files:
+                    self.gallery_idx = (self.gallery_idx - 1) % len(self.gallery_files)
+                    self._show_gallery_item()
+            elif k in (Qt.Key.Key_Right, Qt.Key.Key_L, Qt.Key.Key_Space):
+                if self.gallery_files:
+                    self.gallery_idx = (self.gallery_idx + 1) % len(self.gallery_files)
+                    self._show_gallery_item()
+            elif k in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
+                if self.gallery_files:
+                    victim = self.gallery_files.pop(self.gallery_idx)
+                    try:
+                        os.remove(victim)
+                    except OSError:
+                        pass
+                    self._show_gallery_item()
+            elif k == Qt.Key.Key_Q:
+                self.close()
+            return
+
+        if k in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.on_shoot()
+        elif k == Qt.Key.Key_A:
+            self.on_af_center()
+        elif k in (Qt.Key.Key_Comma, Qt.Key.Key_BracketLeft):
+            pos = self.worker.adjust_focus(-35)
+            if pos is not None:
+                self.lbl_toast.setText(f"Manual Focus (Far): {pos}")
+        elif k in (Qt.Key.Key_Period, Qt.Key.Key_BracketRight):
+            pos = self.worker.adjust_focus(+35)
+            if pos is not None:
+                self.lbl_toast.setText(f"Manual Focus (Near): {pos}")
+        elif k == Qt.Key.Key_F:
+            self.on_flip()
+        elif k == Qt.Key.Key_T:
+            self.on_torch()
+        elif k == Qt.Key.Key_R:
+            self.on_rotate()
+        elif k == Qt.Key.Key_G:
+            self.enter_gallery()
+        elif k in (Qt.Key.Key_K, Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+            ev = self.worker.adjust_ev(+0.5)
+            self.lbl_toast.setText(f"EV: {ev:+.1f}")
+        elif k in (Qt.Key.Key_J, Qt.Key.Key_Minus):
+            ev = self.worker.adjust_ev(-0.5)
+            self.lbl_toast.setText(f"EV: {ev:+.1f}")
+        elif k in (Qt.Key.Key_Escape, Qt.Key.Key_Q):
+            self.close()
+        else:
+            super().keyPressEvent(event)
+
+    def closeEvent(self, event):
+        if self.torch_on:
+            write_sys(TORCH_SYS, 0)
+        self.worker.stop()
+        self.worker.join(timeout=2.0)
+        super().closeEvent(event)
+
+
+def main():
+    app = QApplication(sys.argv)
+    lib = load_isp_lib()
+    win = Q100CameraWindow(lib)
+    win.resize(720, 672)
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
