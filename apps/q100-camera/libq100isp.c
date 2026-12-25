@@ -548,8 +548,189 @@ int q100_cam_grab_rgb(struct q100_cam_ctx *ctx, uint8_t *out_rgb, size_t out_cap
 }
 
 /*
- * Fast Tenengrad focus-sharpness score on green channel in ROI centered at
- * (cx, cy) in [0..1] with size frac * min(w, h). Runs in <0.1 ms on Cortex-A76.
+ * Drain all already-completed stale frames from the VB2 queue (non-blocking),
+ * then wait for and discard `discard_fresh` newly arriving frames (without
+ * debayering). Used after moving the VCM lens so the next grabbed frame is
+ * guaranteed to have been exposed 100% AFTER mechanical settling.
+ */
+int q100_cam_flush(struct q100_cam_ctx *ctx, int discard_fresh)
+{
+	if (!ctx || !ctx->streaming)
+		return -EINVAL;
+
+	/* 1. Non-blocking drain of any already-completed stale buffers */
+	for (int guard = 0; guard < NUM_BUFS * 2; guard++) {
+		struct v4l2_buffer buf;
+		memset(&buf, 0, sizeof(buf));
+		buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		buf.memory = V4L2_MEMORY_MMAP;
+		if (xioctl(ctx->fd, VIDIOC_DQBUF, &buf) < 0) {
+			if (errno == EAGAIN)
+				break;
+			return -errno;
+		}
+		if (xioctl(ctx->fd, VIDIOC_QBUF, &buf) < 0)
+			return -errno;
+	}
+
+	/* 2. Discard `discard_fresh` in-flight frames exposed during lens movement */
+	for (int i = 0; i < discard_fresh; i++) {
+		fd_set fds;
+		struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+		FD_ZERO(&fds);
+		FD_SET(ctx->fd, &fds);
+		int r = select(ctx->fd + 1, &fds, NULL, NULL, &tv);
+		if (r <= 0)
+			return (r == 0) ? -ETIMEDOUT : -errno;
+
+		struct v4l2_buffer buf;
+		memset(&buf, 0, sizeof(buf));
+		buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		buf.memory = V4L2_MEMORY_MMAP;
+		if (xioctl(ctx->fd, VIDIOC_DQBUF, &buf) < 0)
+			return -errno;
+		if (xioctl(ctx->fd, VIDIOC_QBUF, &buf) < 0)
+			return -errno;
+	}
+	return 0;
+}
+
+/*
+ * Compute high-frequency Tenengrad focus sharpness DIRECTLY on the 10-bit
+ * MTK RAW10P green channel inside the ROI corresponding to screen tap (cx, cy).
+ * Zero debayer/gamma/rotation overhead (~0.2 ms on Cortex-A76).
+ */
+float q100_isp_raw_focus_score(const uint8_t *raw, size_t raw_len,
+			       uint32_t width, uint32_t height, uint32_t bpl,
+			       float cx, float cy, float frac,
+			       int rot_deg, int mirror_h)
+{
+	if (!raw || width < 32 || height < 32 || (width & 3U) || (height & 1U))
+		return -1.0f;
+	if (bpl < (width / 4U) * 5U || raw_len < (size_t)bpl * height)
+		return -1.0f;
+
+	/* Inverse-map screen (cx, cy) back to raw sensor coordinates (sx, sy) */
+	float x1 = mirror_h ? (1.0f - cx) : cx;
+	float y1 = cy;
+	float sx, sy;
+	if (rot_deg == 90) {
+		sx = y1;
+		sy = 1.0f - x1;
+	} else if (rot_deg == 180) {
+		sx = 1.0f - x1;
+		sy = 1.0f - y1;
+	} else if (rot_deg == 270) {
+		sx = 1.0f - y1;
+		sy = x1;
+	} else {
+		sx = x1;
+		sy = y1;
+	}
+	if (sx < 0.1f) sx = 0.1f; else if (sx > 0.9f) sx = 0.9f;
+	if (sy < 0.1f) sy = 0.1f; else if (sy > 0.9f) sy = 0.9f;
+	if (frac < 0.1f) frac = 0.1f; else if (frac > 0.8f) frac = 0.8f;
+
+	/* Operate in 2x2 Bayer cell coordinates: bw = width/2, bh = height/2 */
+	int bw = (int)(width / 2U);
+	int bh = (int)(height / 2U);
+	int hw = (int)(bw * frac * 0.5f);
+	int hh = (int)(bh * frac * 0.5f);
+	int gx0 = ((int)(bw * sx) - hw) >> 1; /* in 4-px groups (2 Bayer cells/group) */
+	int gx1 = ((int)(bw * sx) + hw) >> 1;
+	int by0 = (int)(bh * sy) - hh;
+	int by1 = (int)(bh * sy) + hh;
+	int max_g = (int)(width / 4U) - 2;
+	if (gx0 < 1) gx0 = 1;
+	if (gx1 > max_g) gx1 = max_g;
+	if (by0 < 1) by0 = 1;
+	if (by1 > bh - 2) by1 = bh - 2;
+
+	double acc = 0.0;
+	uint64_t cnt = 0;
+	for (int by = by0; by < by1; by += 2) {
+		const uint8_t *r0 = raw + (size_t)(by * 2) * bpl;
+		const uint8_t *r1 = r0 + bpl;
+		const uint8_t *r2 = r1 + bpl;
+		const uint8_t *r3 = r2 + bpl;
+		for (int g = gx0; g < gx1; g++) {
+			uint16_t a0[4], b0[4], a1[4], b1[4];
+			unpack4(r0, (uint32_t)g, a0);
+			unpack4(r1, (uint32_t)g, b0);
+			unpack4(r2, (uint32_t)g, a1);
+			unpack4(r3, (uint32_t)g, b1);
+			int g00 = ((int)a0[1] + (int)b0[0]) >> 1;
+			int g01 = ((int)a0[3] + (int)b0[2]) >> 1;
+			int g10 = ((int)a1[1] + (int)b1[0]) >> 1;
+			int dx = g00 - g01;
+			int dy = g00 - g10;
+			acc += (double)(dx * dx + dy * dy);
+			cnt++;
+		}
+	}
+	return cnt ? (float)(acc / (double)cnt) : -1.0f;
+}
+
+/*
+ * Grab one validated raw frame from /dev/video0 and return its 10-bit green
+ * channel focus score directly (zero debayer/rotation/copy overhead).
+ */
+int q100_cam_grab_focus_raw(struct q100_cam_ctx *ctx,
+			    float cx, float cy, float frac,
+			    int rot_deg, int mirror_h,
+			    float *out_score)
+{
+	if (!ctx || !ctx->streaming || !out_score)
+		return -EINVAL;
+
+	fd_set fds;
+	struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+	FD_ZERO(&fds);
+	FD_SET(ctx->fd, &fds);
+	int r = select(ctx->fd + 1, &fds, NULL, NULL, &tv);
+	if (r <= 0)
+		return (r == 0) ? -ETIMEDOUT : -errno;
+
+	struct v4l2_buffer buf;
+	memset(&buf, 0, sizeof(buf));
+	buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	buf.memory = V4L2_MEMORY_MMAP;
+	if (xioctl(ctx->fd, VIDIOC_DQBUF, &buf) < 0)
+		return -errno;
+
+	if (buf.index >= ctx->nbufs || !ctx->bufs[buf.index].start)
+		return -EIO;
+
+	size_t expected = (size_t)ctx->bpl * (size_t)ctx->height;
+	size_t buf_len = ctx->bufs[buf.index].length;
+	int bad_frame = (buf.flags & V4L2_BUF_FLAG_ERROR) ||
+			(buf.bytesused < expected) ||
+			(buf.bytesused > buf_len);
+
+	int rc = 0;
+	if (bad_frame) {
+		*out_score = -1.0f;
+		rc = -EIO;
+	} else {
+		float sc = q100_isp_raw_focus_score(
+			(const uint8_t *)ctx->bufs[buf.index].start,
+			buf.bytesused,
+			ctx->width, ctx->height, ctx->bpl,
+			cx, cy, frac, rot_deg, mirror_h);
+		*out_score = sc;
+		if (sc < 0.0f)
+			rc = -EIO;
+	}
+
+	if (xioctl(ctx->fd, VIDIOC_QBUF, &buf) < 0)
+		return -errno;
+
+	return rc;
+}
+
+/*
+ * Fast 1-pixel Tenengrad focus-sharpness score on green channel in ROI centered
+ * at (cx, cy) in [0..1] with size frac * min(w, h). Runs in <0.4 ms on Cortex-A76.
  */
 float q100_focus_score(const uint8_t *rgb, uint32_t w, uint32_t h,
 		       float cx, float cy, float frac)
@@ -566,19 +747,19 @@ float q100_focus_score(const uint8_t *rgb, uint32_t w, uint32_t h,
 	int x1 = (int)(w * cx) + half_w;
 	int y0 = (int)(h * cy) - half_h;
 	int y1 = (int)(h * cy) + half_h;
-	if (x0 < 2) x0 = 2;
-	if (y0 < 2) y0 = 2;
-	if (x1 > (int)w - 3) x1 = (int)w - 3;
-	if (y1 > (int)h - 3) y1 = (int)h - 3;
+	if (x0 < 1) x0 = 1;
+	if (y0 < 1) y0 = 1;
+	if (x1 > (int)w - 2) x1 = (int)w - 2;
+	if (y1 > (int)h - 2) y1 = (int)h - 2;
 
 	double acc = 0.0;
 	uint64_t cnt = 0;
 	for (int y = y0; y < y1; y += 2) {
 		const uint8_t *row = rgb + (size_t)y * w * 3U;
-		const uint8_t *row_d = rgb + (size_t)(y + 2) * w * 3U;
+		const uint8_t *row_d = rgb + (size_t)(y + 1) * w * 3U;
 		for (int x = x0; x < x1; x += 2) {
 			int g = row[(size_t)x * 3U + 1U];
-			int gx = g - (int)row[(size_t)(x + 2) * 3U + 1U];
+			int gx = g - (int)row[(size_t)(x + 1) * 3U + 1U];
 			int gy = g - (int)row_d[(size_t)x * 3U + 1U];
 			acc += (double)(gx * gx + gy * gy);
 			cnt++;

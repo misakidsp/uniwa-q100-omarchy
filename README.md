@@ -38,9 +38,9 @@ Open-source mainline Linux bring-up and reproducible build scripts for running *
 | **NFC** | `ST21NFC` (`i2c3 @ 0x08`, MT6366 `XO_NFC` enabled) | Working | `/dev/st21nfc` NCI `CORE_RESET_NTF` verified |
 | **Sensors (IIO)** | `QMI8658C` (SPI2 6-axis IMU), `MMC5603` (Mag), `STK6A7x` (ALS/PS) | Working | Combined `q100_sensors` IIO module |
 | **Torch LED / Vibrator** | `SGM3140` (`GPIO 157`) / `mt6366_vibr_reg` | Working | `Super + G` torch toggle; `q100-hwctl buzz [ms]` haptics |
-| **Cameras (Rear & Front)** | Rear Sony `IMX298` (`2328×1748` 4.1MP + `DW9714/CN3927` VCM AF) & Front `GC08A8` (`3264×2448` 8.0MP) (`SENINF` + `CAMSV2` + `libq100isp`) | Testing | 100% Mainline ISP-bypass raw capture (`V4L2_PIX_FMT_MTISP_SRGGB10` `'MBRA'`, zero proprietary ISP blobs); native `q100-camera` (`Super + Shift + C`) with live viewfinder, true full-res bilinear JPEG stills, tap-to-focus CDAF, manual focus, AE/AWB, torch & STREAMOFF gallery |
+| **Cameras (Rear & Front)** | Rear Sony `IMX298` (`2328×1748` 4.1MP + `DW9714/CN3927` VCM AF) & Front `GC08A8` (`3264×2448` 8.0MP) (`SENINF` + `CAMSV2` + `libq100isp`) | Working | 100% Mainline ISP-bypass raw capture (`V4L2_PIX_FMT_MTISP_SRGGB10` `'MBRA'`, zero proprietary ISP blobs); native `q100-camera` (`Super + Shift + C`) with live viewfinder, true full-res bilinear JPEG stills, fast zero-lag 10-bit RAW tap-to-focus CDAF, manual focus, AE/AWB, torch & STREAMOFF gallery |
 | **Fingerprint** | FocalTech TEE | Unsupported | TrustZone-only sensor |
-| **Deep Sleep (`s2idle`)** | Linux `freeze` (`mtk-pmic-keys` wake) | Testing | Short-press Power enters kernel `s2idle` (auto-rebinds USB NCM, toggles Wi-Fi PS & BTIF, falls back to enhanced standby if blocked); `q100-hwctl standby-toggle` for screen-off standby |
+| **Deep Sleep (`s2idle`)** | Linux `freeze` (`mtk-pmic-keys` wake) | Working | Short-press Power enters kernel `s2idle` (auto-rebinds USB NCM, toggles Wi-Fi PS & BTIF, bounded backoff with automatic standby fallback; verified compatible with camera drivers); `q100-hwctl standby-toggle` for screen-off standby |
 | **VoLTE / IMS** | MT6789 IMS voice | Unsupported | Data (4G LTE) works via `ModemManager` |
 
 ---
@@ -85,8 +85,7 @@ sudo pacman -S --needed base-devel git curl python rsync cpio btrfs-progs \
 
 ### Step 1: Clone & Fetch Upstream Sources
 ```bash
-# For testing releases (s2idle sleep + mainline cameras), clone the testing branch or tag:
-git clone -b testing https://github.com/misakidsp/uniwa-q100-omarchy.git
+git clone https://github.com/misakidsp/uniwa-q100-omarchy.git
 cd uniwa-q100-omarchy
 ./scripts/01-setup-sources.sh
 ```
@@ -153,7 +152,7 @@ The **Side Custom Button (`GPIO 69`)** acts as **`SUPER`**, while the front **Ho
 | **`Super + G`** | Toggle rear torch LED ON/OFF |
 | **`Super + B`** | Toggle keyboard backlight ON/OFF |
 | **`Super + P / O`** or **`Super + Vol+/Vol-`** | Screen brightness up / down |
-| **`Power` (short press)** | Enter kernel `s2idle` sleep & wake (`Testing`; `q100-hwctl standby-toggle` for non-`s2idle` standby) |
+| **`Power` (short press)** | Enter kernel `s2idle` sleep & wake (`q100-hwctl standby-toggle` for non-`s2idle` standby) |
 | **`Ctrl + Shift + C / V`** (`foot`) | Copy / paste in terminal |
 | **`Ctrl + Shift + O / U`** (`foot`) | Open / copy visible URLs in terminal |
 

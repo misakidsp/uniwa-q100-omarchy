@@ -120,38 +120,67 @@ def save_qimage_atomic(qimg: QImage, out_path: str, quality: int = 94) -> tuple[
         return False, str(e)
 
 
-def run_cdaf_sweep(eval_fn, initial_pos: int, coarse=(100, 200, 300, 400, 500, 620, 740, 880)):
+def run_cdaf_sweep(eval_fn, initial_pos: int, coarse=(40, 170, 300, 440, 590, 760)):
     """
-    2-stage coarse-to-fine CDAF solver.
+    Fast 2-stage coarse-to-fine CDAF solver with early-stop hill detection
+    and 3-point parabolic peak refinement (~6-8 evaluations total).
     eval_fn(pos) -> float >= 0 on valid focus sample, or < 0 on failure/abort.
     Returns (ok: bool, best_pos: int, best_score: float).
     """
-    best_pos = initial_pos
-    best_score = -1.0
-    valid_samples = 0
+    scores = {}
 
+    def measure(p):
+        p = max(0, min(1023, int(p)))
+        if p in scores:
+            return scores[p]
+        sc = eval_fn(p)
+        if sc >= 0.0:
+            scores[p] = sc
+        return sc
+
+    best_so_far = -1.0
+    declining = 0
     for p in coarse:
-        sc = eval_fn(p)
-        if sc >= 0.0:
-            valid_samples += 1
-            if sc > best_score:
-                best_score = sc
-                best_pos = p
+        sc = measure(p)
+        if sc < 0.0:
+            continue
+        if sc > best_so_far:
+            best_so_far = sc
+            declining = 0
+        elif best_so_far > 0.0 and sc < best_so_far * 0.65:
+            declining += 1
+            if declining >= 2:
+                # Clearly passed the optical focus peak; stop coarse sweep early
+                break
 
-    if valid_samples == 0:
+    if not scores:
         return False, initial_pos, -1.0
 
-    fine = sorted({max(0, min(1023, best_pos + d)) for d in (-60, -30, 0, 30, 60)})
-    for p in fine:
-        sc = eval_fn(p)
-        if sc >= 0.0:
-            valid_samples += 1
-            if sc > best_score:
-                best_score = sc
-                best_pos = p
+    best_pos = max(scores, key=lambda k: scores[k])
 
-    if valid_samples == 0 or best_score < 0.0:
-        return False, initial_pos, -1.0
+    # Stage 2: tight fine bracket around coarse peak (+/- 50, then +/- 25 on winning side)
+    measure(best_pos - 50)
+    measure(best_pos + 50)
+    best_pos = max(scores, key=lambda k: scores[k])
+
+    fine_step = 25
+    measure(best_pos - fine_step)
+    measure(best_pos + fine_step)
+
+    best_pos = max(scores, key=lambda k: scores[k])
+    best_score = scores[best_pos]
+
+    # Parabolic sub-step refinement if both immediate neighbors were measured
+    p_l = best_pos - fine_step
+    p_r = best_pos + fine_step
+    if p_l in scores and p_r in scores:
+        y_l, y_c, y_r = scores[p_l], best_score, scores[p_r]
+        denom = (y_l - 2.0 * y_c + y_r)
+        if denom < -1e-6:
+            delta = 0.5 * (y_l - y_r) / denom
+            delta = max(-0.5, min(0.5, delta))
+            best_pos = max(0, min(1023, int(round(best_pos + delta * fine_step))))
+
     return True, best_pos, best_score
 
 
@@ -232,6 +261,18 @@ def load_isp_lib():
                 ctypes.POINTER(ctypes.c_uint32),
             ]
             lib.q100_cam_grab_rgb.restype = ctypes.c_int
+            lib.q100_cam_flush.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.q100_cam_flush.restype = ctypes.c_int
+            lib.q100_cam_grab_focus_raw.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_float,
+                ctypes.c_float,
+                ctypes.c_float,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_float),
+            ]
+            lib.q100_cam_grab_focus_raw.restype = ctypes.c_int
             lib.q100_focus_score.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_uint32,
@@ -450,46 +491,51 @@ class CameraWorker(threading.Thread):
         self.signals.status_msg.emit(f"{cam['name']} ready ({self.active_w}x{self.active_h})")
         return ctx
 
-    def _run_cdaf(self, cam, rot, prev_buf, luma, ow, oh, cx, cy):
-        """Fast 2-stage coarse-to-fine CDAF on Rear VCM with strict failure reporting."""
+    def _run_cdaf(self, cam, rot, _buf, _luma, _ow, _oh, cx, cy):
+        """Fast zero-lag 2-stage CDAF directly on 10-bit RAW green channel."""
         self.signals.af_state.emit(cx, cy, "seeking", self.focus_pos)
         self.signals.status_msg.emit("Focusing...")
+        last_pos = [self.focus_pos]
+        score_out = ctypes.c_float(-1.0)
 
         def eval_pos(pos):
+            if not self.running:
+                return -1.0
             pos = max(0, min(1023, int(pos)))
+            jump = abs(pos - last_pos[0])
             if not write_sys(f"{CAM0_SYS}/focus", pos):
                 return -1.0
-            for k in range(2):
-                if not self.running:
-                    return -1.0
-                rc = self.lib.q100_cam_grab_rgb(
-                    self.ctx, prev_buf, len(prev_buf), 2, rot, cam["mirror"],
-                    ctypes.byref(luma), ctypes.byref(ow), ctypes.byref(oh),
-                )
-                if rc != 0 or ow.value == 0 or oh.value == 0:
-                    return -1.0
-                if k == 1:
-                    qimg = QImage(
-                        bytes(prev_buf[: ow.value * oh.value * 3]),
-                        ow.value, oh.value, ow.value * 3,
-                        QImage.Format.Format_RGB888,
-                    ).copy()
-                    self.signals.frame_ready.emit(qimg, 15.0, luma.value, pos)
-            return float(self.lib.q100_focus_score(prev_buf, ow.value, oh.value, cx, cy, 0.32))
+            last_pos[0] = pos
+            # Adaptive settle: small fine moves settle in ~6 ms, big jumps in ~16 ms
+            time.sleep(0.016 if jump > 80 else 0.006)
+            if self.lib.q100_cam_flush(self.ctx, 1) != 0:
+                return -1.0
+            rc = self.lib.q100_cam_grab_focus_raw(
+                self.ctx, cx, cy, 0.28, rot, cam["mirror"], ctypes.byref(score_out)
+            )
+            if rc != 0:
+                return -1.0
+            return float(score_out.value)
 
+        t0 = time.monotonic()
         ok, best_pos, best_score = run_cdaf_sweep(eval_pos, self.focus_pos)
+        dt_ms = (time.monotonic() - t0) * 1000.0
         if not ok or not write_sys(f"{CAM0_SYS}/focus", best_pos):
             write_sys(f"{CAM0_SYS}/focus", self.focus_pos)
             self.signals.af_state.emit(cx, cy, "failed", self.focus_pos)
             self.signals.status_msg.emit("AF Failed (no valid frames or VCM error)")
             return
 
+        # Flush stale frame so live viewfinder snaps to final focus immediately
+        time.sleep(0.012)
+        self.lib.q100_cam_flush(self.ctx, 1)
+
         with self.lock:
             self.focus_pos = best_pos
             rot_copy = dict(self.rot_override)
         save_config(rot_copy, best_pos)
         self.signals.af_state.emit(cx, cy, "locked", best_pos)
-        self.signals.status_msg.emit(f"AF Locked: {best_pos} (score {best_score:.0f})")
+        self.signals.status_msg.emit(f"AF Locked: {best_pos} ({dt_ms:.0f} ms)")
 
     def run(self):
         os.makedirs(PICTURES_DIR, exist_ok=True)
@@ -498,7 +544,7 @@ class CameraWorker(threading.Thread):
             self.want_switch = False
 
         self.ctx = self._open_cam(cur_idx)
-        prev_buf = (ctypes.c_uint8 * (1024 * 1024 * 3))()
+        prev_buf = (ctypes.c_uint8 * (1700 * 1300 * 3))()
         full_buf = None
         full_buf_sz = 0
         luma = ctypes.c_float(0.0)

@@ -284,6 +284,19 @@ int main(void)
 	assert(ss > 10000.0f);
 	assert(q100_focus_score(NULL, 0, 0, 0.5f, 0.5f, 0.4f) < 0.0f);
 
+	/* 9. Direct 10-bit RAW focus score + error rejection */
+	setup_mock(2328, 1748);
+	ctx = q100_cam_open("/dev/mock0", 2328, 1748);
+	assert(ctx != NULL);
+	float rscore = -1.0f;
+	assert(q100_cam_grab_focus_raw(ctx, 0.5f, 0.5f, 0.28f, 0, 0, &rscore) == 0);
+	assert(rscore >= 0.0f && rscore < 1.0f);
+	mock_v4l.dq_flags = V4L2_BUF_FLAG_ERROR;
+	assert(q100_cam_grab_focus_raw(ctx, 0.5f, 0.5f, 0.28f, 90, 0, &rscore) == -EIO);
+	assert(rscore < 0.0f);
+	q100_cam_close(ctx);
+	teardown_mock();
+
 	free(flat);
 	free(sharp);
 	free(big);

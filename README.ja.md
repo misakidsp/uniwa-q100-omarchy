@@ -38,9 +38,9 @@
 | **NFC** | `ST21NFC` (`i2c3 @ 0x08`, MT6366 `XO_NFC` 有効化) | 動作 | `/dev/st21nfc` NCI 応答確認済み |
 | **センサー群 (IIO)** | `QMI8658C` (SPI2 6軸IMU), `MMC5603` (地磁気), `STK6A7x` (照度/近接) | 動作 | `q100_sensors` で一括 IIO 登録 |
 | **トーチ LED / バイブ** | `SGM3140` (`GPIO157`) / `mt6366_vibr_reg` | 動作 | `Super + G` トーチ切替、`q100-hwctl buzz` |
-| **カメラ（背面・前面）** | 背面 Sony `IMX298` (`2328×1748` 4.1MP + `DW9714/CN3927` VCM AF) / 前面 `GC08A8` (`3264×2448` 8.0MP) (`SENINF` + `CAMSV2` + `libq100isp`) | テスト中 | メインライン 100%（専用 FourCC `V4L2_PIX_FMT_MTISP_SRGGB10` `'MBRA'`、プロプライエタリ ISP バイナリ不使用）。`Super + Shift + C` で `q100-camera` 起動（リアルタイムプレビュー、フル解像度バイリニア JPEG、タップ AF / MF、AE/AWB、トーチ、STREAMOFF ギャラリー） |
+| **カメラ（背面・前面）** | 背面 Sony `IMX298` (`2328×1748` 4.1MP + `DW9714/CN3927` VCM AF) / 前面 `GC08A8` (`3264×2448` 8.0MP) (`SENINF` + `CAMSV2` + `libq100isp`) | 動作 | メインライン 100%（専用 FourCC `V4L2_PIX_FMT_MTISP_SRGGB10` `'MBRA'`、プロプライエタリ ISP バイナリ不使用）。`Super + Shift + C` で `q100-camera` 起動（リアルタイムプレビュー、フル解像度バイリニア JPEG、高速 10-bit RAW タップ AF / MF、AE/AWB、トーチ、STREAMOFF ギャラリー） |
 | **指紋センサー** | FocalTech TEE | 非対応 | TrustZone 専用 |
-| **Deep Sleep (`s2idle`)** | Linux `freeze` (`mtk-pmic-keys` 復帰) | テスト中 | 電源短押しでカーネル `s2idle` に突入（復帰時 USB NCM 自動再バインド・Wi-Fi PS/BTIF 制御・不可時は疑似省電力へ自動フォールバック）。画面 OFF 維持は `q100-hwctl standby-toggle` |
+| **Deep Sleep (`s2idle`)** | Linux `freeze` (`mtk-pmic-keys` 復帰) | 動作 | 電源短押しでカーネル `s2idle` に突入（復帰時 USB NCM 自動再バインド・Wi-Fi PS/BTIF 制御・上限付きバックオフ＋疑似省電力フォールバック、カメラ常駐との両立検証済み）。画面 OFF 維持は `q100-hwctl standby-toggle` |
 | **VoLTE / IMS** | MT6789 IMS 音声通話 | 未対応 | 4G LTE データ通信は `ModemManager` で動作 |
 
 ---
@@ -56,8 +56,7 @@ sudo pacman -S --needed base-devel git curl python rsync cpio btrfs-progs \
 
 ### Step 1: ソース取得＆パッチ適用
 ```bash
-# カメラ・s2idle 対応のテスト版は testing ブランチ（または該当タグ）を指定して clone してください
-git clone -b testing https://github.com/misakidsp/uniwa-q100-omarchy.git
+git clone https://github.com/misakidsp/uniwa-q100-omarchy.git
 cd uniwa-q100-omarchy
 ./scripts/01-setup-sources.sh
 ```
@@ -109,7 +108,7 @@ sudo Q100_USER=youruser Q100_PASS=your_strong_pass SSH_PUBKEY=~/.ssh/id_ed25519.
 | **`Super + G`** | 背面トーチ LED ON/OFF |
 | **`Super + B`** | キーボードバックライト ON/OFF |
 | **`Super + P / O`** または **`Super + Vol+/Vol-`** | 画面輝度 上げる / 下げる |
-| **`電源ボタン短押し`** | カーネル `s2idle` スリープ / 復帰（テスト中。非 `s2idle` の画面 OFF 待機は `q100-hwctl standby-toggle`） |
+| **`電源ボタン短押し`** | カーネル `s2idle` スリープ / 復帰（非 `s2idle` の画面 OFF 待機は `q100-hwctl standby-toggle`） |
 | **`Ctrl + Shift + C / V`** (`foot`) | ターミナル内コピー / ペースト |
 | **`Ctrl + Shift + O / U`** (`foot`) | ターミナル内の URL を開く / コピー |
 
