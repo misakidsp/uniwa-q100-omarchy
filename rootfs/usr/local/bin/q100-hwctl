@@ -275,9 +275,11 @@ PYEOF
     sleep 0.6
 
     # 3. Enter kernel s2idle; stay asleep until Power button IRQ increments.
-    #    On transient bursts (e.g. Wi-Fi scan / LTE paging), back off briefly while
-    #    polling Power IRQ instead of permanently abandoning s2idle into standby.
+    #    On transient bursts (e.g. Wi-Fi scan / LTE paging), back off up to 4
+    #    cycles (~20s) while polling Power IRQ; if still continuously bouncing,
+    #    fall back cleanly to enhanced low-power standby instead of looping forever.
     bounces=0
+    backoff_cycles=0
     fallback=0
     woke_by_power=0
     while true; do
@@ -296,6 +298,11 @@ PYEOF
       if (( t1 - t0 < 2 )); then
         bounces=$(( bounces + 1 ))
         if (( bounces >= 6 )); then
+          backoff_cycles=$(( backoff_cycles + 1 ))
+          if (( backoff_cycles > 4 )); then
+            fallback=1
+            break
+          fi
           # Wait up to 4s for transient scan/DHCP/paging burst to settle, checking Power every 0.2s
           for _ in $(seq 1 20); do
             sleep 0.2
@@ -313,6 +320,7 @@ PYEOF
         fi
       else
         bounces=0
+        backoff_cycles=0
         sleep 0.2
       fi
     done

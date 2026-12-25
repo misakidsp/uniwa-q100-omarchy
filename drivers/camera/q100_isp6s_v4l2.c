@@ -2,8 +2,14 @@
 /*
  * MediaTek MT6789 ISP6s CAMSV2/CAMSV3/CAM_A V4L2 RAW Capture Driver (UNIWA Q100)
  *
- * Captures MIPI CSI-2 RAW10P / RAW8 frames directly into 32-bit physically
- * contiguous CMA DMA buffers via SMI LARB13 / LARB16 (PA bypass mode).
+ * Captures MIPI CSI-2 RAW10 frames directly into 32-bit physically contiguous
+ * DMA CMA buffers via SMI LARB13 / LARB16.
+ *
+ * NOTE (Mainline Bring-up Workaround):
+ * Upstream Linux 7.3 lacks mtk_iommu support for MT6789, so SMI LARBs operate
+ * in direct 32-bit physical-address bypass mode (F_MMU_EN=0) backed by CMA.
+ * Migrating to standard IOMMU-backed DMA mapping + mtk-smi LARB management
+ * remains a follow-up once MT6789 IOMMU support lands upstream.
  */
 
 #include <linux/clk.h>
@@ -34,10 +40,10 @@
 
 #include "q100_cam_v4l2.h"
 
-#define ISP6S_DEFAULT_WIDTH		2104
-#define ISP6S_DEFAULT_HEIGHT		1560
-#define ISP6S_CAMA_DEFAULT_WIDTH	4208
-#define ISP6S_CAMA_DEFAULT_HEIGHT	3120
+#define ISP6S_DEFAULT_WIDTH		2328
+#define ISP6S_DEFAULT_HEIGHT		1748
+#define ISP6S_CAMA_DEFAULT_WIDTH	4656
+#define ISP6S_CAMA_DEFAULT_HEIGHT	3496
 #define ISP6S_RECOVERY_ERR_THRESH	4U
 
 enum isp6s_node_kind {
@@ -48,19 +54,53 @@ enum isp6s_node_kind {
 
 struct isp6s_fmt_info {
 	u32 fourcc;
-	u32 bpp; /* 8 or 10 */
+	u32 bpp; /* 10 */
+	const char *desc;
 };
 
-static const struct isp6s_fmt_info isp6s_raw_formats[] = {
-	{ V4L2_PIX_FMT_SRGGB10P, 10 },
-	{ V4L2_PIX_FMT_SGRBG10P, 10 },
-	{ V4L2_PIX_FMT_SGBRG10P, 10 },
-	{ V4L2_PIX_FMT_SBGGR10P, 10 },
-	{ V4L2_PIX_FMT_SRGGB8,    8 },
-	{ V4L2_PIX_FMT_SGRBG8,    8 },
-	{ V4L2_PIX_FMT_SGBRG8,    8 },
-	{ V4L2_PIX_FMT_SBGGR8,    8 },
+struct isp6s_mode_size {
+	u32 width;
+	u32 height;
 };
+
+/* Dedicated MTK ISP6s 40-bit LE packed RAW10 only (avoids misadvertising standard MIPI SRGGB10P) */
+static const struct isp6s_fmt_info isp6s_raw_formats[] = {
+	{ V4L2_PIX_FMT_MTISP_SRGGB10, 10, "10-bit Bayer RGRG/GBGB (MTK LE)" },
+};
+
+/* Verified Q100 sensor modes on CAMSV2 (<= 4096 px width limit) */
+static const struct isp6s_mode_size isp6s_camsv_modes[] = {
+	{ 2328, 1748 }, /* Rear IMX298 preview/capture (CSI1, 4-lane) */
+	{ 3264, 2448 }, /* Front GC08A8 8MP (CSI0, 4-lane) */
+	{ 2104, 1560 }, /* Fallback IMX135 */
+};
+
+/* Verified Q100 sensor modes on CAM_A */
+static const struct isp6s_mode_size isp6s_cama_modes[] = {
+	{ 2328, 1748 },
+	{ 3264, 2448 },
+	{ 4656, 3496 }, /* Rear IMX298 16MP */
+};
+
+static void isp6s_snap_mode(bool is_cama, u32 *w, u32 *h)
+{
+	const struct isp6s_mode_size *modes = is_cama ? isp6s_cama_modes : isp6s_camsv_modes;
+	size_t n = is_cama ? ARRAY_SIZE(isp6s_cama_modes) : ARRAY_SIZE(isp6s_camsv_modes);
+	size_t i, best = 0;
+	u64 best_dist = U64_MAX;
+
+	for (i = 0; i < n; i++) {
+		s64 dw = (s64)*w - (s64)modes[i].width;
+		s64 dh = (s64)*h - (s64)modes[i].height;
+		u64 dist = (u64)(dw * dw + dh * dh);
+		if (dist < best_dist) {
+			best_dist = dist;
+			best = i;
+		}
+	}
+	*w = modes[best].width;
+	*h = modes[best].height;
+}
 
 static const struct isp6s_fmt_info *isp6s_find_fmt(u32 fourcc)
 {
@@ -777,8 +817,15 @@ static int isp6s_start_streaming(struct vb2_queue *vq, unsigned int count)
 	WRITE_ONCE(node->streaming, true);
 
 	mutex_lock(&isp->stream_lock);
+	if (!isp->seninf_sd) {
+		mutex_unlock(&isp->stream_lock);
+		dev_err(isp->dev, "%s: cannot stream ON without bound SENINF subdev\n",
+			node->vdev.name);
+		ret = -ENODEV;
+		goto err_hw;
+	}
 	ret = isp6s_route_seninf_locked(node, true);
-	if (!ret && isp->seninf_sd) {
+	if (!ret) {
 		ret = v4l2_subdev_call(isp->seninf_sd, video, s_stream, 1);
 		if (ret)
 			isp6s_route_seninf_locked(node, false);
@@ -860,6 +907,7 @@ static int isp6s_enum_fmt_vid(struct file *file, void *priv, struct v4l2_fmtdesc
 	if (f->index >= ARRAY_SIZE(isp6s_raw_formats))
 		return -EINVAL;
 	f->pixelformat = isp6s_raw_formats[f->index].fourcc;
+	strscpy(f->description, isp6s_raw_formats[f->index].desc, sizeof(f->description));
 	return 0;
 }
 
@@ -879,10 +927,14 @@ static int isp6s_g_fmt_vid(struct file *file, void *priv, struct v4l2_format *f)
 
 static int isp6s_try_fmt_vid(struct file *file, void *priv, struct v4l2_format *f)
 {
+	struct isp6s_video_node *node = video_drvdata(file);
 	const struct isp6s_fmt_info *info = isp6s_find_fmt(f->fmt.pix.pixelformat);
-	u32 w = clamp_t(u32, ALIGN(f->fmt.pix.width, 4), 64, 8192);
-	u32 h = clamp_t(u32, ALIGN(f->fmt.pix.height, 2), 64, 6144);
-	u32 bpl = (info->bpp == 8) ? ALIGN(w, 16) : ALIGN((w / 4U) * 5U, 16);
+	u32 w = f->fmt.pix.width;
+	u32 h = f->fmt.pix.height;
+	u32 bpl;
+
+	isp6s_snap_mode(isp6s_node_is_cama(node), &w, &h);
+	bpl = ALIGN((w / 4U) * 5U, 16);
 
 	f->fmt.pix.width = w;
 	f->fmt.pix.height = h;
@@ -957,7 +1009,7 @@ static int isp6s_register_node(struct q100_isp6s *isp, struct isp6s_video_node *
 	INIT_LIST_HEAD(&node->pending);
 	INIT_WORK(&node->recovery_work, isp6s_recovery_work);
 
-	node->pixelformat = V4L2_PIX_FMT_SRGGB10P;
+	node->pixelformat = V4L2_PIX_FMT_MTISP_SRGGB10;
 	node->bpp = 10;
 	node->width = is_cama ? ISP6S_CAMA_DEFAULT_WIDTH : ISP6S_DEFAULT_WIDTH;
 	node->height = is_cama ? ISP6S_CAMA_DEFAULT_HEIGHT : ISP6S_DEFAULT_HEIGHT;

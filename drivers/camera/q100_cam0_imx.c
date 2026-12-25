@@ -644,18 +644,21 @@ static ssize_t exposure_store(struct device *dev, struct device_attribute *attr,
 {
 	struct q100_cam0 *cam = to_cam0(i2c_get_clientdata(to_i2c_client(dev)));
 	u32 val;
+	int ret = 0;
 
 	if (kstrtou32(buf, 0, &val))
 		return -EINVAL;
 	val = clamp_t(u32, val, 4, 3580);
 	mutex_lock(&cam->lock);
-	cam->def_exposure = val;
 	if (cam->streaming) {
-		cam0_write_reg(cam->active_client, IMX_REG_EXPOSURE_H, (val >> 8) & 0xff);
-		cam0_write_reg(cam->active_client, IMX_REG_EXPOSURE_L, val & 0xff);
+		ret = cam0_write_reg(cam->active_client, IMX_REG_EXPOSURE_H, (val >> 8) & 0xff);
+		if (!ret)
+			ret = cam0_write_reg(cam->active_client, IMX_REG_EXPOSURE_L, val & 0xff);
 	}
+	if (!ret)
+		cam->def_exposure = val;
 	mutex_unlock(&cam->lock);
-	return count;
+	return ret ? ret : count;
 }
 static DEVICE_ATTR_WO(exposure);
 
@@ -664,14 +667,17 @@ static ssize_t test_pattern_store(struct device *dev, struct device_attribute *a
 {
 	struct q100_cam0 *cam = to_cam0(i2c_get_clientdata(to_i2c_client(dev)));
 	u32 val;
+	int ret = 0;
+
 	if (kstrtou32(buf, 0, &val))
 		return -EINVAL;
 	mutex_lock(&cam->lock);
-	cam->def_test_pattern = val;
 	if (cam->streaming)
-		cam0_write_reg(cam->active_client, IMX_REG_TEST_PATTERN, val & 0xff);
+		ret = cam0_write_reg(cam->active_client, IMX_REG_TEST_PATTERN, val & 0xff);
+	if (!ret)
+		cam->def_test_pattern = val;
 	mutex_unlock(&cam->lock);
-	return count;
+	return ret ? ret : count;
 }
 static DEVICE_ATTR_WO(test_pattern);
 
@@ -680,21 +686,25 @@ static ssize_t gain_store(struct device *dev, struct device_attribute *attr,
 {
 	struct q100_cam0 *cam = to_cam0(i2c_get_clientdata(to_i2c_client(dev)));
 	u32 val;
+	int ret = 0;
+
 	if (kstrtou32(buf, 0, &val))
 		return -EINVAL;
 	val = clamp_t(u32, val, 0, 480);
 	mutex_lock(&cam->lock);
-	cam->def_gain = val;
 	if (cam->streaming) {
 		if (cam->model == CAM0_MODEL_IMX298) {
-			cam0_write_reg(cam->active_client, IMX_REG_AGAIN_IMX298_H, (val >> 8) & 0x03);
-			cam0_write_reg(cam->active_client, IMX_REG_AGAIN_IMX298_L, val & 0xff);
+			ret = cam0_write_reg(cam->active_client, IMX_REG_AGAIN_IMX298_H, (val >> 8) & 0x03);
+			if (!ret)
+				ret = cam0_write_reg(cam->active_client, IMX_REG_AGAIN_IMX298_L, val & 0xff);
 		} else {
-			cam0_write_reg(cam->active_client, IMX_REG_AGAIN_IMX135, val & 0xff);
+			ret = cam0_write_reg(cam->active_client, IMX_REG_AGAIN_IMX135, val & 0xff);
 		}
 	}
+	if (!ret)
+		cam->def_gain = val;
 	mutex_unlock(&cam->lock);
-	return count;
+	return ret ? ret : count;
 }
 static DEVICE_ATTR_WO(gain);
 
@@ -710,16 +720,22 @@ static ssize_t focus_store(struct device *dev, struct device_attribute *attr,
 {
 	struct q100_cam0 *cam = to_cam0(i2c_get_clientdata(to_i2c_client(dev)));
 	u32 val;
+	int ret = 0;
 
 	if (kstrtou32(buf, 0, &val))
 		return -EINVAL;
 	val = clamp_t(u32, val, 0, 1023);
 	mutex_lock(&cam->lock);
-	cam->focus_pos = val;
-	if (cam->powered && cam->vcm_present)
-		cam0_vcm_write(cam, val);
+	if (!cam->vcm_present) {
+		mutex_unlock(&cam->lock);
+		return -ENODEV;
+	}
+	if (cam->powered)
+		ret = cam0_vcm_write(cam, val);
+	if (!ret)
+		cam->focus_pos = val;
 	mutex_unlock(&cam->lock);
-	return count;
+	return ret ? ret : count;
 }
 static DEVICE_ATTR_RW(focus);
 

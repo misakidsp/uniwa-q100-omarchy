@@ -37,3 +37,6 @@ packages/*/*.tar.gz
 *.cfg
 *.nmconnection
 !rootfs/etc/NetworkManager/conf.d/*.conf
+
+__pycache__/
+*.py[cod]

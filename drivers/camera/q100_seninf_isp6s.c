@@ -433,6 +433,13 @@ static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
 	src_sd = seninf_get_active_src_locked(seninf);
 
 	if (enable) {
+		if (!src_sd) {
+			dev_err(seninf->dev,
+				"cannot stream ON: active_cam=%u has no bound sensor\n",
+				seninf->active_cam);
+			ret = -ENODEV;
+			goto out_unlock;
+		}
 		if (seninf->stream_count > 0) {
 			seninf_apply_routes_locked(seninf);
 			seninf->stream_count++;
@@ -452,19 +459,17 @@ static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
 		dev_info(seninf->dev,
 			 "stream ON: cam=%u csi_port=%u src_port=%u lanes=%u src=%s\n",
 			 seninf->active_cam, seninf->csi_port, seninf->src_port,
-			 seninf->num_lanes, src_sd ? src_sd->name : "(none)");
+			 seninf->num_lanes, src_sd->name);
 
 		seninf_apply_routes_locked(seninf);
-		if (src_sd) {
-			ret = v4l2_subdev_call(src_sd, video, s_stream, 1);
-			if (ret) {
-				dev_err(seninf->dev, "sensor %s stream ON failed: %d\n",
-					src_sd->name, ret);
-				seninf_disable_hw_locked(seninf);
-				clk_bulk_disable_unprepare(seninf->num_clks, seninf->clks);
-				pm_runtime_put(seninf->dev);
-				goto out_unlock;
-			}
+		ret = v4l2_subdev_call(src_sd, video, s_stream, 1);
+		if (ret) {
+			dev_err(seninf->dev, "sensor %s stream ON failed: %d\n",
+				src_sd->name, ret);
+			seninf_disable_hw_locked(seninf);
+			clk_bulk_disable_unprepare(seninf->num_clks, seninf->clks);
+			pm_runtime_put(seninf->dev);
+			goto out_unlock;
 		}
 		seninf->stream_count = 1;
 	} else {

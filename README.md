@@ -38,7 +38,7 @@ Open-source mainline Linux bring-up and reproducible build scripts for running *
 | **NFC** | `ST21NFC` (`i2c3 @ 0x08`, MT6366 `XO_NFC` enabled) | Working | `/dev/st21nfc` NCI `CORE_RESET_NTF` verified |
 | **Sensors (IIO)** | `QMI8658C` (SPI2 6-axis IMU), `MMC5603` (Mag), `STK6A7x` (ALS/PS) | Working | Combined `q100_sensors` IIO module |
 | **Torch LED / Vibrator** | `SGM3140` (`GPIO 157`) / `mt6366_vibr_reg` | Working | `Super + G` torch toggle; `q100-hwctl buzz [ms]` haptics |
-| **Cameras (Rear & Front)** | Rear Sony `IMX298` + `DW9714/CN3927` VCM AF & Front `GC08A8` 8MP (`SENINF` + `CAMSV2` + `libq100isp`) | Testing | 100% Mainline ISP-bypass raw capture (zero proprietary ISP blobs); native `q100-camera` app (`Super + Shift + C`) with live viewfinder, tap-to-focus CDAF, manual focus, AE/AWB, torch, JPEG capture & in-app gallery |
+| **Cameras (Rear & Front)** | Rear Sony `IMX298` (`2328×1748` 4.1MP + `DW9714/CN3927` VCM AF) & Front `GC08A8` (`3264×2448` 8.0MP) (`SENINF` + `CAMSV2` + `libq100isp`) | Testing | 100% Mainline ISP-bypass raw capture (`V4L2_PIX_FMT_MTISP_SRGGB10` `'MBRA'`, zero proprietary ISP blobs); native `q100-camera` (`Super + Shift + C`) with live viewfinder, true full-res bilinear JPEG stills, tap-to-focus CDAF, manual focus, AE/AWB, torch & STREAMOFF gallery |
 | **Fingerprint** | FocalTech TEE | Unsupported | TrustZone-only sensor |
 | **Deep Sleep (`s2idle`)** | Linux `freeze` (`mtk-pmic-keys` wake) | Testing | Short-press Power enters kernel `s2idle` (auto-rebinds USB NCM, toggles Wi-Fi PS & BTIF, falls back to enhanced standby if blocked); `q100-hwctl standby-toggle` for screen-off standby |
 | **VoLTE / IMS** | MT6789 IMS voice | Unsupported | Data (4G LTE) works via `ModemManager` |
@@ -60,6 +60,7 @@ Open-source mainline Linux bring-up and reproducible build scripts for running *
 │   ├── nfc/st21nfc.c                     # ST21NFC with MT6366 XO_NFC clock enable + retry
 │   └── camera/                           # MT6789 ISP6s SENINF + CAMSV2 + WL28661D + IMX298/VCM + GC08A8
 ├── apps/q100-camera/                     # Fast C software ISP (libq100isp.c) + PyQt6 camera app (q100-camera)
+├── tests/                                # Host-runnable ASan/UBSan C & Python camera regression tests
 ├── packages/modemmanager-q100/           # ModemManager 1.24.2 mtk-ccci plugin (PAP/CHAP + IPv4 EIF)
 ├── rootfs/                               # Arch Linux ARM / Hyprland / keyd / systemd config overlay
 ├── build/                                # Package list & pacman build config
@@ -84,25 +85,31 @@ sudo pacman -S --needed base-devel git curl python rsync cpio btrfs-progs \
 
 ### Step 1: Clone & Fetch Upstream Sources
 ```bash
-git clone https://github.com/misakidsp/uniwa-q100-omarchy.git
+# For testing releases (s2idle sleep + mainline cameras), clone the testing branch or tag:
+git clone -b testing https://github.com/misakidsp/uniwa-q100-omarchy.git
 cd uniwa-q100-omarchy
 ./scripts/01-setup-sources.sh
 ```
 This downloads `linux-7.3.3.tar.xz` from `cdn.kernel.org`, checks out the verified `zinwa-q25-linux` commit, applies the MT6789/BORE patches, and wires in `mt8781-uniwa-q100.dts` and `kernel/q100.config`.
 
 ### Step 2: Build Kernel, Drivers, Rootfs & Ramdisk-less Boot Image
+`Q100_PASS` and/or `SSH_PUBKEY` must be specified explicitly (weak default credentials and root SSH login are disabled; over Wi-Fi/LTE only SSH key authentication is allowed):
 ```bash
-sudo Q100_USER=youruser Q100_PASS=yourpass SSH_PUBKEY=~/.ssh/id_ed25519.pub \
+sudo Q100_USER=youruser Q100_PASS=your_strong_pass SSH_PUBKEY=~/.ssh/id_ed25519.pub \
   ./scripts/02-build-all.sh
 ```
 Outputs in `out/`:
 - `out/boot_ramdiskless.img` — Android boot v4 image with 0-byte external ramdisk, embedded DTB + `initramfs.cpio`, and AVB hash footer
 - `out/userdata/userdata_*.simg` — 48 MiB sparse btrfs rootfs chunks
 
-### Step 3: Flash via Fastboot
+### Step 3: Flash via Fastboot (Fresh Install vs Boot-Only Update)
 Boot your unlocked UNIWA Q100 into fastboot mode (make sure you have a full stock backup first):
 ```bash
-./scripts/03-flash-fastboot.sh
+# Fresh installation (pre-validates boot + all sparse chunks, asks confirmation before erasing userdata):
+./scripts/03-flash-fastboot.sh --fresh-install
+
+# Existing installation kernel/DTB update ONLY (preserves userdata; sync matching modules to Q100 first!):
+./scripts/03-flash-fastboot.sh --boot-only
 ```
 
 ### Step 4: Post-Install Over SSH (Firmware Extraction + LTE Setup)

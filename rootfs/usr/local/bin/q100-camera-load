@@ -1,32 +1,77 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Post-boot loader for UNIWA Q100 Mainline ISP6s camera drivers.
 set -euo pipefail
-# Ensure smi_common_disp never runtime-suspends under ovl0
-[ -w /sys/bus/platform/devices/14002000.smi/power/control ] && \
+
+# Ensure smi_common_disp never runtime-suspends under active ovl0
+if [ -w /sys/bus/platform/devices/14002000.smi/power/control ]; then
     echo on > /sys/bus/platform/devices/14002000.smi/power/control || true
+fi
 
 modprobe videobuf2-dma-contig || true
 modprobe videobuf2-v4l2 || true
 
 KO_DIR=/usr/local/lib/q100-camera
 for m in q100cam_wl28661d q100cam_imx q100cam_gc08a8 q100cam_seninf q100cam_isp6s; do
-    lsmod | grep -q "^${m} " || insmod "$KO_DIR/${m}.ko"
+    if ! lsmod | grep -q "^${m} "; then
+        if [ ! -f "$KO_DIR/${m}.ko" ]; then
+            echo "q100-camera-load: missing $KO_DIR/${m}.ko" >&2
+            continue
+        fi
+        insmod "$KO_DIR/${m}.ko"
+    fi
 done
 
-sleep 0.4
-for f in \
-    /sys/bus/platform/devices/1a004000.seninf-v4l2/active_cam \
-    /sys/bus/platform/devices/1a004000.seninf-v4l2/csi_port \
-    /sys/bus/platform/devices/1a004000.seninf-v4l2/src_port \
-    /sys/bus/platform/devices/1a004000.seninf-v4l2/lanes \
-    /sys/bus/i2c/devices/8-001a/mode \
-    /sys/bus/i2c/devices/8-001a/exposure \
-    /sys/bus/i2c/devices/8-001a/gain \
-    /sys/bus/i2c/devices/8-001a/test_pattern \
-    /sys/bus/i2c/devices/8-001a/focus \
-    /sys/bus/i2c/devices/4-0031/mode \
-    /sys/bus/i2c/devices/4-0031/exposure \
-    /sys/bus/i2c/devices/4-0031/gain \
-    /sys/bus/i2c/devices/4-0031/test_pattern \
-    /sys/class/leds/flashlight-torch/brightness; do
-    [ -e "$f" ] && chgrp video "$f" && chmod g+w "$f" || true
+REQUIRED_NODES=(
+    /dev/video0
+    /sys/bus/platform/devices/1a004000.seninf-v4l2/active_cam
+    /sys/bus/i2c/devices/8-001a/exposure
+    /sys/bus/i2c/devices/8-001a/focus
+    /sys/bus/i2c/devices/4-0031/exposure
+)
+
+# Wait up to 5 seconds for deferred probe / sysfs creation instead of fixed sleep
+ready=0
+for _ in $(seq 1 50); do
+    missing=0
+    for p in "${REQUIRED_NODES[@]}"; do
+        [ -e "$p" ] || { missing=1; break; }
+    done
+    if [ "$missing" -eq 0 ]; then
+        ready=1
+        break
+    fi
+    sleep 0.1
 done
+
+if [ "$ready" -eq 0 ]; then
+    for p in "${REQUIRED_NODES[@]}"; do
+        [ -e "$p" ] || echo "q100-camera-load: WARN node not ready after 5s: $p" >&2
+    done
+fi
+
+SYSFS_NODES=(
+    /sys/bus/platform/devices/1a004000.seninf-v4l2/active_cam
+    /sys/bus/platform/devices/1a004000.seninf-v4l2/csi_port
+    /sys/bus/platform/devices/1a004000.seninf-v4l2/src_port
+    /sys/bus/platform/devices/1a004000.seninf-v4l2/lanes
+    /sys/bus/i2c/devices/8-001a/mode
+    /sys/bus/i2c/devices/8-001a/exposure
+    /sys/bus/i2c/devices/8-001a/gain
+    /sys/bus/i2c/devices/8-001a/test_pattern
+    /sys/bus/i2c/devices/8-001a/focus
+    /sys/bus/i2c/devices/4-0031/mode
+    /sys/bus/i2c/devices/4-0031/exposure
+    /sys/bus/i2c/devices/4-0031/gain
+    /sys/bus/i2c/devices/4-0031/test_pattern
+    /sys/class/leds/flashlight-torch/brightness
+)
+
+applied=0
+for f in "${SYSFS_NODES[@]}"; do
+    if [ -e "$f" ]; then
+        chgrp video "$f" && chmod g+w "$f" && applied=$((applied + 1)) || \
+            echo "q100-camera-load: WARN failed to set group perms on $f" >&2
+    fi
+done
+echo "q100-camera-load: ready=$ready perms_applied=${applied}/${#SYSFS_NODES[@]}"

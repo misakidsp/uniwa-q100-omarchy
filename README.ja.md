@@ -38,7 +38,7 @@
 | **NFC** | `ST21NFC` (`i2c3 @ 0x08`, MT6366 `XO_NFC` 有効化) | 動作 | `/dev/st21nfc` NCI 応答確認済み |
 | **センサー群 (IIO)** | `QMI8658C` (SPI2 6軸IMU), `MMC5603` (地磁気), `STK6A7x` (照度/近接) | 動作 | `q100_sensors` で一括 IIO 登録 |
 | **トーチ LED / バイブ** | `SGM3140` (`GPIO157`) / `mt6366_vibr_reg` | 動作 | `Super + G` トーチ切替、`q100-hwctl buzz` |
-| **カメラ（背面・前面）** | 背面 Sony `IMX298` + `DW9714/CN3927` VCM AF / 前面 `GC08A8` 8MP (`SENINF` + `CAMSV2` + `libq100isp`) | テスト中 | メインライン 100%（プロプライエタリ ISP バイナリ不使用）。`Super + Shift + C` で `q100-camera` 起動（リアルタイムプレビュー、タップ AF / マニュアルフォーカス、AE/AWB、トーチ、JPEG 撮影＆ギャラリー） |
+| **カメラ（背面・前面）** | 背面 Sony `IMX298` (`2328×1748` 4.1MP + `DW9714/CN3927` VCM AF) / 前面 `GC08A8` (`3264×2448` 8.0MP) (`SENINF` + `CAMSV2` + `libq100isp`) | テスト中 | メインライン 100%（専用 FourCC `V4L2_PIX_FMT_MTISP_SRGGB10` `'MBRA'`、プロプライエタリ ISP バイナリ不使用）。`Super + Shift + C` で `q100-camera` 起動（リアルタイムプレビュー、フル解像度バイリニア JPEG、タップ AF / MF、AE/AWB、トーチ、STREAMOFF ギャラリー） |
 | **指紋センサー** | FocalTech TEE | 非対応 | TrustZone 専用 |
 | **Deep Sleep (`s2idle`)** | Linux `freeze` (`mtk-pmic-keys` 復帰) | テスト中 | 電源短押しでカーネル `s2idle` に突入（復帰時 USB NCM 自動再バインド・Wi-Fi PS/BTIF 制御・不可時は疑似省電力へ自動フォールバック）。画面 OFF 維持は `q100-hwctl standby-toggle` |
 | **VoLTE / IMS** | MT6789 IMS 音声通話 | 未対応 | 4G LTE データ通信は `ModemManager` で動作 |
@@ -56,20 +56,26 @@ sudo pacman -S --needed base-devel git curl python rsync cpio btrfs-progs \
 
 ### Step 1: ソース取得＆パッチ適用
 ```bash
-git clone https://github.com/misakidsp/uniwa-q100-omarchy.git
+# カメラ・s2idle 対応のテスト版は testing ブランチ（または該当タグ）を指定して clone してください
+git clone -b testing https://github.com/misakidsp/uniwa-q100-omarchy.git
 cd uniwa-q100-omarchy
 ./scripts/01-setup-sources.sh
 ```
 
 ### Step 2: フルビルド（カーネル・ドライバ・rootfs・ramdisk-less boot.img）
+セキュリティ上、既定の弱いパスワード・root SSH ログインは無効化されています。必ず `SSH_PUBKEY` または強い `Q100_PASS` を明示指定してください（Wi-Fi/LTE 経由の SSH は鍵認証のみ許可）：
 ```bash
-sudo Q100_USER=youruser Q100_PASS=yourpass SSH_PUBKEY=~/.ssh/id_ed25519.pub \
+sudo Q100_USER=youruser Q100_PASS=your_strong_pass SSH_PUBKEY=~/.ssh/id_ed25519.pub \
   ./scripts/02-build-all.sh
 ```
 
-### Step 3: Fastboot で書き込み
+### Step 3: Fastboot で書き込み（初回導入 vs ブート更新の分離）
 ```bash
-./scripts/03-flash-fastboot.sh
+# 新規インストール（boot と全 sparse chunk を事前検証し、確認のうえ userdata を消去して書き込み）
+./scripts/03-flash-fastboot.sh --fresh-install
+
+# 既存環境のカーネル／DTB のみ更新（userdata 保持。先に対応するカーネルモジュールを実機へ反映してください）
+./scripts/03-flash-fastboot.sh --boot-only
 ```
 
 ### Step 4: 初回起動後のデバイスセットアップ（FW 抽出・LTE プラグイン導入）

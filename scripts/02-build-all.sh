@@ -12,8 +12,8 @@
 #   WORK_DIR   Sources/staging directory (default: <repo>/work)
 #   OUT_DIR    Build output directory    (default: <repo>/out)
 #   Q100_USER  Initial login user        (default: omarchy)
-#   Q100_PASS  Initial login password    (default: omarchy)
-#   SSH_PUBKEY Optional path to SSH public key to authorize
+#   Q100_PASS  Initial login password    (required unless SSH_PUBKEY is set)
+#   SSH_PUBKEY Path to SSH public key    (recommended; enables key-only SSH)
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "Run as root: sudo $0" >&2; exit 1; }
@@ -26,9 +26,15 @@ KSRC="$WORK_DIR/linux-7.3"
 KSTAGE="$WORK_DIR/kstage"
 ROOT="$OUT_DIR/rootfs"
 Q100_USER="${Q100_USER:-omarchy}"
-Q100_PASS="${Q100_PASS:-omarchy}"
+Q100_PASS="${Q100_PASS:-}"
 SSH_PUBKEY="${SSH_PUBKEY:-}"
 MK=(make -C "$KSRC" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION= -j"$(nproc)")
+
+if [ -z "$Q100_PASS" ] && { [ -z "$SSH_PUBKEY" ] || [ ! -f "$SSH_PUBKEY" ]; }; then
+    echo "ERROR: Set Q100_PASS=<strong-password> and/or SSH_PUBKEY=/path/to/key.pub." >&2
+    echo "       Default weak credentials are intentionally disabled for security." >&2
+    exit 1
+fi
 
 log() { printf '\033[1;32m==> %s\033[0m\n' "$*"; }
 in_root() { arch-chroot "$ROOT" "$@"; }
@@ -148,20 +154,38 @@ fi
 cp -a --no-preserve=ownership "$REPO/rootfs/etc/skel/." "$ROOT/home/$Q100_USER/"
 ln -sfn /mnt/sdcard "$ROOT/home/$Q100_USER/SDCard"
 in_root chown -R "$Q100_USER:$Q100_USER" "/home/$Q100_USER"
-printf '%s:%s\n' "$Q100_USER" "$Q100_PASS" | in_root chpasswd
-printf 'root:%s\n' "$Q100_PASS" | in_root chpasswd
+if [ -n "$Q100_PASS" ]; then
+    printf '%s:%s\n' "$Q100_USER" "$Q100_PASS" | in_root chpasswd
+else
+    in_root passwd -l "$Q100_USER" >/dev/null
+fi
+# Lock root password by default (use sudo from Q100_USER)
+in_root passwd -l root >/dev/null
 
-install -Dm644 /dev/stdin "$ROOT/etc/ssh/sshd_config.d/10-q100.conf" <<'EOF'
-PermitRootLogin yes
-PasswordAuthentication yes
-EOF
+# Secure SSH defaults: never allow root SSH login; require key auth over Wi-Fi/LTE.
+# If no SSH_PUBKEY was provided, allow password auth ONLY on the local USB NCM subnet.
 if [ -n "$SSH_PUBKEY" ] && [ -f "$SSH_PUBKEY" ]; then
-    for h in "$ROOT/root" "$ROOT/home/$Q100_USER"; do
-        install -d -m700 "$h/.ssh"
-        cat "$SSH_PUBKEY" >> "$h/.ssh/authorized_keys"
-        chmod 600 "$h/.ssh/authorized_keys"
-    done
+    install -Dm644 /dev/stdin "$ROOT/etc/ssh/sshd_config.d/10-q100.conf" <<'EOF'
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+EOF
+    install -d -m700 "$ROOT/home/$Q100_USER/.ssh"
+    cat "$SSH_PUBKEY" >> "$ROOT/home/$Q100_USER/.ssh/authorized_keys"
+    chmod 600 "$ROOT/home/$Q100_USER/.ssh/authorized_keys"
     in_root chown -R "$Q100_USER:$Q100_USER" "/home/$Q100_USER/.ssh"
+else
+    install -Dm644 /dev/stdin "$ROOT/etc/ssh/sshd_config.d/10-q100.conf" <<'EOF'
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+
+# Local USB NCM gadget link only (10.15.19.0/24) when built without SSH_PUBKEY
+Match Address 10.15.19.0/24
+    PasswordAuthentication yes
+EOF
 fi
 
 in_root systemctl enable \

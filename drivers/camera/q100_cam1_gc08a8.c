@@ -445,17 +445,21 @@ static ssize_t exposure_store(struct device *dev, struct device_attribute *attr,
 {
 	struct q100_gc08a8 *gc = to_gc08a8(i2c_get_clientdata(to_i2c_client(dev)));
 	u32 val;
+	int ret = 0;
+
 	if (kstrtou32(buf, 0, &val))
 		return -EINVAL;
 	val = clamp_t(u32, val, 4, 2520);
 	mutex_lock(&gc->lock);
-	gc->def_exposure = val;
 	if (gc->streaming) {
-		gc_write_reg(gc->active_client, GC08A8_REG_EXPOSURE_H, (val >> 8) & 0xff);
-		gc_write_reg(gc->active_client, GC08A8_REG_EXPOSURE_L, val & 0xff);
+		ret = gc_write_reg(gc->active_client, GC08A8_REG_EXPOSURE_H, (val >> 8) & 0xff);
+		if (!ret)
+			ret = gc_write_reg(gc->active_client, GC08A8_REG_EXPOSURE_L, val & 0xff);
 	}
+	if (!ret)
+		gc->def_exposure = val;
 	mutex_unlock(&gc->lock);
-	return count;
+	return ret ? ret : count;
 }
 static DEVICE_ATTR_WO(exposure);
 
@@ -464,17 +468,21 @@ static ssize_t gain_store(struct device *dev, struct device_attribute *attr,
 {
 	struct q100_gc08a8 *gc = to_gc08a8(i2c_get_clientdata(to_i2c_client(dev)));
 	u32 val;
+	int ret = 0;
+
 	if (kstrtou32(buf, 0, &val))
 		return -EINVAL;
 	val = clamp_t(u32, val, 0x0400, 0x4000);
 	mutex_lock(&gc->lock);
-	gc->def_gain = val;
 	if (gc->streaming) {
-		gc_write_reg(gc->active_client, GC08A8_REG_GAIN_H, (val >> 8) & 0xff);
-		gc_write_reg(gc->active_client, GC08A8_REG_GAIN_L, val & 0xff);
+		ret = gc_write_reg(gc->active_client, GC08A8_REG_GAIN_H, (val >> 8) & 0xff);
+		if (!ret)
+			ret = gc_write_reg(gc->active_client, GC08A8_REG_GAIN_L, val & 0xff);
 	}
+	if (!ret)
+		gc->def_gain = val;
 	mutex_unlock(&gc->lock);
-	return count;
+	return ret ? ret : count;
 }
 static DEVICE_ATTR_WO(gain);
 
@@ -483,14 +491,17 @@ static ssize_t test_pattern_store(struct device *dev, struct device_attribute *a
 {
 	struct q100_gc08a8 *gc = to_gc08a8(i2c_get_clientdata(to_i2c_client(dev)));
 	u32 val;
+	int ret = 0;
+
 	if (kstrtou32(buf, 0, &val))
 		return -EINVAL;
 	mutex_lock(&gc->lock);
-	gc->def_test_pattern = val;
 	if (gc->streaming)
-		gc_write_reg(gc->active_client, GC08A8_REG_TEST_PATTERN, val ? 0x01 : 0x00);
+		ret = gc_write_reg(gc->active_client, GC08A8_REG_TEST_PATTERN, val ? 0x01 : 0x00);
+	if (!ret)
+		gc->def_test_pattern = val;
 	mutex_unlock(&gc->lock);
-	return count;
+	return ret ? ret : count;
 }
 static DEVICE_ATTR_WO(test_pattern);
 

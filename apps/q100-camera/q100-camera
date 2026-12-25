@@ -5,21 +5,23 @@ Q100 Camera - Native Mainline Linux Camera App for UNIWA Q100 (720x672).
 
 Features:
   - Smooth live viewfinder via MT6789 ISP6s SENINF + CAMSV2 + libq100isp.so
-  - Rear Camera (Sony IMX298 + DW9714/CN3927 VCM AF) & Front Camera (GC08A8 8MP)
+  - Rear Camera (Sony IMX298 2328x1748 + DW9714/CN3927 VCM AF) & Front Camera (GC08A8 3264x2448)
+  - True full-resolution bilinear Bayer JPEG capture (4.1MP rear / 8.0MP front)
   - 2-stage Contrast-Detection Auto-Focus (tap anywhere on preview or press A)
   - Manual focus (,/. or [/]), Real-time AE + highlight-safe AWB
   - Persistent per-camera rotation & focus config (~/.config/q100-camera.json)
-  - Full-resolution JPEG photo capture to ~/Pictures/Q100_*.jpg + in-app Gallery
+  - Atomic collision-free JPEG saving to ~/Pictures/Q100_*.jpg + in-app Gallery
+  - Clean hardware STREAMOFF while viewing Gallery or exiting
 
 Shortcuts:
-  Space / Enter : Take photo
+  Space / Enter : Take full-resolution photo
   A / Tap View  : Auto-Focus (Rear VCM CDAF)
   , / . ([ / ]) : Manual Focus Far / Near (0..1023)
   F             : Flip Rear / Front camera
   T             : Toggle Rear LED Torch
   R             : Rotate 90 deg (auto-saved per camera)
   K / J         : Brightness (EV) Up / Down
-  G             : Toggle Quick Gallery (H/L or Arrows browse, Backspace delete)
+  G             : Toggle Quick Gallery (STREAMOFF while open; H/L browse, Del delete)
   Esc / Q       : Exit Gallery or Quit (cleanly powers down camera)
 """
 
@@ -83,6 +85,76 @@ CAMS = {
 }
 
 
+def next_photo_path(pictures_dir: str, tag: str, now: datetime.datetime | None = None) -> str:
+    """Generate a collision-free JPEG path with millisecond precision and counter fallback."""
+    if now is None:
+        now = datetime.datetime.now()
+    ts = now.strftime("%Y%m%d_%H%M%S") + f"_{now.microsecond // 1000:03d}"
+    base = os.path.join(pictures_dir, f"Q100_{ts}_{tag}")
+    candidate = f"{base}.jpg"
+    seq = 1
+    while os.path.exists(candidate):
+        candidate = f"{base}_{seq:02d}.jpg"
+        seq += 1
+    return candidate
+
+
+def save_qimage_atomic(qimg: QImage, out_path: str, quality: int = 94) -> tuple[bool, str]:
+    """Atomically write JPEG via temp file and verify non-empty output."""
+    tmp_path = f"{out_path}.tmp.{os.getpid()}.jpg"
+    try:
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+        ok = qimg.save(tmp_path, "JPEG", quality)
+        if not ok:
+            raise OSError("JPEG encoder / disk write failed")
+        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+            raise OSError("Saved JPEG is empty")
+        os.replace(tmp_path, out_path)
+        return True, ""
+    except OSError as e:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        return False, str(e)
+
+
+def run_cdaf_sweep(eval_fn, initial_pos: int, coarse=(100, 200, 300, 400, 500, 620, 740, 880)):
+    """
+    2-stage coarse-to-fine CDAF solver.
+    eval_fn(pos) -> float >= 0 on valid focus sample, or < 0 on failure/abort.
+    Returns (ok: bool, best_pos: int, best_score: float).
+    """
+    best_pos = initial_pos
+    best_score = -1.0
+    valid_samples = 0
+
+    for p in coarse:
+        sc = eval_fn(p)
+        if sc >= 0.0:
+            valid_samples += 1
+            if sc > best_score:
+                best_score = sc
+                best_pos = p
+
+    if valid_samples == 0:
+        return False, initial_pos, -1.0
+
+    fine = sorted({max(0, min(1023, best_pos + d)) for d in (-60, -30, 0, 30, 60)})
+    for p in fine:
+        sc = eval_fn(p)
+        if sc >= 0.0:
+            valid_samples += 1
+            if sc > best_score:
+                best_score = sc
+                best_pos = p
+
+    if valid_samples == 0 or best_score < 0.0:
+        return False, initial_pos, -1.0
+    return True, best_pos, best_score
+
+
 def load_config():
     cfg = {"rot": {"0": CAMS[0]["rot"], "1": CAMS[1]["rot"]}, "focus": 280}
     try:
@@ -140,11 +212,18 @@ def load_isp_lib():
             lib = ctypes.CDLL(p)
             lib.q100_cam_open.argtypes = [ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32]
             lib.q100_cam_open.restype = ctypes.c_void_p
+            lib.q100_cam_get_size.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            lib.q100_cam_get_size.restype = ctypes.c_int
             lib.q100_cam_close.argtypes = [ctypes.c_void_p]
             lib.q100_cam_close.restype = None
             lib.q100_cam_grab_rgb.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_void_p,
+                ctypes.c_size_t,
                 ctypes.c_int,
                 ctypes.c_int,
                 ctypes.c_int,
@@ -175,7 +254,7 @@ class ViewfinderLabel(QLabel):
         self.setStyleSheet("background-color: #000000; color: #9aa7b4;")
         self.setMinimumSize(320, 320)
         self._img_rect = QRect()
-        self._af_box = None  # (cx, cy, state: "seeking" | "locked")
+        self._af_box = None  # (cx, cy, state: "seeking" | "locked" | "failed")
 
     def set_af_box(self, cx, cy, state):
         self._af_box = (cx, cy, state) if state else None
@@ -206,7 +285,12 @@ class ViewfinderLabel(QLabel):
         if self._af_box and self._img_rect.isValid():
             cx, cy, state = self._af_box
             painter = QPainter(self)
-            color = QColor("#ffd54f") if state == "seeking" else QColor("#4cff88")
+            if state == "seeking":
+                color = QColor("#ffd54f")
+            elif state == "failed":
+                color = QColor("#ff5252")
+            else:
+                color = QColor("#4cff88")
             pen = QPen(color, 2)
             painter.setPen(pen)
             box = int(min(self._img_rect.width(), self._img_rect.height()) * 0.22)
@@ -218,7 +302,8 @@ class ViewfinderLabel(QLabel):
 
 class CamSignals(QObject):
     frame_ready = pyqtSignal(QImage, float, float, int)
-    photo_saved = pyqtSignal(str)
+    photo_saved = pyqtSignal(str, int, int)
+    photo_failed = pyqtSignal(str)
     status_msg = pyqtSignal(str)
     af_state = pyqtSignal(float, float, str, int)
 
@@ -239,6 +324,8 @@ class CameraWorker(threading.Thread):
         self.want_af = None  # (cx, cy) or None
         self.paused = False
         self.ctx = None
+        self.active_w = CAMS[0]["w"]
+        self.active_h = CAMS[0]["h"]
         # AE state
         self.cur_exp = 900.0
         self.cur_gain = 2.0
@@ -263,13 +350,15 @@ class CameraWorker(threading.Thread):
     def adjust_focus(self, delta):
         with self.lock:
             if not CAMS[self.cam_idx]["has_af"]:
-                return None
-            self.focus_pos = max(0, min(1023, self.focus_pos + delta))
-            pos = self.focus_pos
+                return None, "Front camera is fixed-focus"
+            target = max(0, min(1023, self.focus_pos + delta))
             rot_copy = dict(self.rot_override)
-        write_sys(f"{CAM0_SYS}/focus", pos)
-        save_config(rot_copy, pos)
-        return pos
+        if not write_sys(f"{CAM0_SYS}/focus", target):
+            return None, "Focus write failed (check VCM / video group)"
+        with self.lock:
+            self.focus_pos = target
+        save_config(rot_copy, target)
+        return target, ""
 
     def rotate_next(self):
         with self.lock:
@@ -324,10 +413,17 @@ class CameraWorker(threading.Thread):
         write_sys(f"{cam['sys']}/exposure", exp_i)
         write_sys(f"{cam['sys']}/gain", g_reg)
 
+    def _close_cam(self):
+        if self.ctx:
+            self.lib.q100_cam_close(self.ctx)
+            self.ctx = None
+
     def _open_cam(self, idx):
         cam = CAMS[idx]
         self.signals.status_msg.emit(f"Opening {cam['name']}...")
-        write_sys(f"{SENINF_SYS}/active_cam", idx)
+        if not write_sys(f"{SENINF_SYS}/active_cam", idx):
+            self.signals.status_msg.emit(f"Failed to select {cam['name']} (active_cam sysfs)")
+            return None
         if idx == 0:
             write_sys(f"{CAM0_SYS}/mode", 0)
             write_sys(f"{CAM0_SYS}/focus", self.focus_pos)
@@ -348,26 +444,29 @@ class CameraWorker(threading.Thread):
         if not ctx:
             self.signals.status_msg.emit(f"Failed to open {cam['name']} on {dev.decode()}")
             return None
-        self.signals.status_msg.emit(f"{cam['name']} ready")
+        aw, ah = ctypes.c_uint32(cam["w"]), ctypes.c_uint32(cam["h"])
+        self.lib.q100_cam_get_size(ctx, ctypes.byref(aw), ctypes.byref(ah))
+        self.active_w, self.active_h = aw.value, ah.value
+        self.signals.status_msg.emit(f"{cam['name']} ready ({self.active_w}x{self.active_h})")
         return ctx
 
     def _run_cdaf(self, cam, rot, prev_buf, luma, ow, oh, cx, cy):
-        """Fast 2-stage coarse-to-fine Contrast-Detection Auto-Focus on Rear VCM."""
+        """Fast 2-stage coarse-to-fine CDAF on Rear VCM with strict failure reporting."""
         self.signals.af_state.emit(cx, cy, "seeking", self.focus_pos)
         self.signals.status_msg.emit("Focusing...")
 
         def eval_pos(pos):
             pos = max(0, min(1023, int(pos)))
-            write_sys(f"{CAM0_SYS}/focus", pos)
-            # 1 settle frame + 1 measured frame (~65 ms total)
+            if not write_sys(f"{CAM0_SYS}/focus", pos):
+                return -1.0
             for k in range(2):
                 if not self.running:
                     return -1.0
                 rc = self.lib.q100_cam_grab_rgb(
-                    self.ctx, prev_buf, 2, rot, cam["mirror"],
+                    self.ctx, prev_buf, len(prev_buf), 2, rot, cam["mirror"],
                     ctypes.byref(luma), ctypes.byref(ow), ctypes.byref(oh),
                 )
-                if rc != 0:
+                if rc != 0 or ow.value == 0 or oh.value == 0:
                     return -1.0
                 if k == 1:
                     qimg = QImage(
@@ -378,29 +477,13 @@ class CameraWorker(threading.Thread):
                     self.signals.frame_ready.emit(qimg, 15.0, luma.value, pos)
             return float(self.lib.q100_focus_score(prev_buf, ow.value, oh.value, cx, cy, 0.32))
 
-        # Stage 1: coarse sweep across infinity -> macro
-        coarse = (100, 200, 300, 400, 500, 620, 740, 880)
-        best_pos = self.focus_pos
-        best_score = -1.0
-        for p in coarse:
-            if not self.running:
-                return
-            sc = eval_pos(p)
-            if sc > best_score:
-                best_score = sc
-                best_pos = p
+        ok, best_pos, best_score = run_cdaf_sweep(eval_pos, self.focus_pos)
+        if not ok or not write_sys(f"{CAM0_SYS}/focus", best_pos):
+            write_sys(f"{CAM0_SYS}/focus", self.focus_pos)
+            self.signals.af_state.emit(cx, cy, "failed", self.focus_pos)
+            self.signals.status_msg.emit("AF Failed (no valid frames or VCM error)")
+            return
 
-        # Stage 2: fine refinement around best coarse peak
-        fine = sorted({max(0, min(1023, best_pos + d)) for d in (-60, -30, 0, 30, 60)})
-        for p in fine:
-            if not self.running:
-                return
-            sc = eval_pos(p)
-            if sc > best_score:
-                best_score = sc
-                best_pos = p
-
-        write_sys(f"{CAM0_SYS}/focus", best_pos)
         with self.lock:
             self.focus_pos = best_pos
             rot_copy = dict(self.rot_override)
@@ -416,7 +499,8 @@ class CameraWorker(threading.Thread):
 
         self.ctx = self._open_cam(cur_idx)
         prev_buf = (ctypes.c_uint8 * (1024 * 1024 * 3))()
-        full_buf = (ctypes.c_uint8 * (1800 * 1400 * 3))()
+        full_buf = None
+        full_buf_sz = 0
         luma = ctypes.c_float(0.0)
         ow = ctypes.c_uint32(0)
         oh = ctypes.c_uint32(0)
@@ -424,6 +508,7 @@ class CameraWorker(threading.Thread):
         t_last = time.monotonic()
         fps = 0.0
         frame_n = 0
+        consec_err = 0
 
         while self.running:
             with self.lock:
@@ -438,21 +523,25 @@ class CameraWorker(threading.Thread):
                 self.want_photo = False
                 self.want_af = None
 
-            if do_switch:
+            # Power down sensor/DMA (STREAMOFF) while Gallery is open
+            if is_paused:
                 if self.ctx:
-                    self.lib.q100_cam_close(self.ctx)
-                    self.ctx = None
+                    self._close_cam()
+                time.sleep(0.08)
+                continue
+
+            if do_switch:
+                self._close_cam()
                 cur_idx = new_idx
                 self.ctx = self._open_cam(cur_idx)
                 frame_n = 0
+                consec_err = 0
                 continue
 
             if not self.ctx:
-                time.sleep(0.3)
-                continue
-
-            if is_paused:
-                time.sleep(0.08)
+                self.ctx = self._open_cam(cur_idx)
+                if not self.ctx:
+                    time.sleep(0.5)
                 continue
 
             cam = CAMS[cur_idx]
@@ -462,30 +551,45 @@ class CameraWorker(threading.Thread):
                 continue
 
             if do_photo:
+                need_sz = self.active_w * self.active_h * 3
+                if full_buf is None or full_buf_sz < need_sz:
+                    full_buf = (ctypes.c_uint8 * need_sz)()
+                    full_buf_sz = need_sz
+                # True full-resolution bilinear Bayer debayer (step=0)
                 rc = self.lib.q100_cam_grab_rgb(
-                    self.ctx, full_buf, 1, rot, cam["mirror"],
+                    self.ctx, full_buf, full_buf_sz, 0, rot, cam["mirror"],
                     ctypes.byref(luma), ctypes.byref(ow), ctypes.byref(oh),
                 )
-                if rc == 0 and ow.value > 0 and oh.value > 0:
-                    qimg = QImage(
-                        bytes(full_buf[: ow.value * oh.value * 3]),
-                        ow.value, oh.value, ow.value * 3,
-                        QImage.Format.Format_RGB888,
-                    ).copy()
-                    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-                    tag = "rear" if cur_idx == 0 else "front"
-                    out_path = os.path.join(PICTURES_DIR, f"Q100_{ts}_{tag}.jpg")
-                    qimg.save(out_path, "JPEG", 94)
-                    self.signals.photo_saved.emit(out_path)
+                if rc != 0 or ow.value == 0 or oh.value == 0:
+                    self.signals.photo_failed.emit(f"Capture failed (err {rc})")
+                    continue
+                qimg = QImage(
+                    bytes(full_buf[: ow.value * oh.value * 3]),
+                    ow.value, oh.value, ow.value * 3,
+                    QImage.Format.Format_RGB888,
+                ).copy()
+                tag = "rear" if cur_idx == 0 else "front"
+                out_path = next_photo_path(PICTURES_DIR, tag)
+                ok, err = save_qimage_atomic(qimg, out_path, quality=94)
+                if ok:
+                    self.signals.photo_saved.emit(out_path, ow.value, oh.value)
+                else:
+                    self.signals.photo_failed.emit(f"Save failed: {err}")
                 continue
 
             rc = self.lib.q100_cam_grab_rgb(
-                self.ctx, prev_buf, 2, rot, cam["mirror"],
+                self.ctx, prev_buf, len(prev_buf), 2, rot, cam["mirror"],
                 ctypes.byref(luma), ctypes.byref(ow), ctypes.byref(oh),
             )
             if rc != 0:
+                consec_err += 1
+                if consec_err >= 8:
+                    self.signals.status_msg.emit(f"Stream error ({rc}), reopening {cam['name']}...")
+                    self._close_cam()
+                    consec_err = 0
                 time.sleep(0.05)
                 continue
+            consec_err = 0
 
             frame_n += 1
             if frame_n % 3 == 0:
@@ -504,9 +608,7 @@ class CameraWorker(threading.Thread):
             ).copy()
             self.signals.frame_ready.emit(qimg, fps, luma.value, cur_focus)
 
-        if self.ctx:
-            self.lib.q100_cam_close(self.ctx)
-            self.ctx = None
+        self._close_cam()
 
 
 class Q100CameraWindow(QMainWindow):
@@ -558,7 +660,7 @@ class Q100CameraWindow(QMainWindow):
         # Status toast
         self.lbl_toast = QLabel("Space:Shoot | Tap/A:AF | ,/.:Focus | F:Flip | T:Torch | G:Gallery")
         self.lbl_toast.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_toast.setStyleSheet("background-color: #141920; color: #a8c7fa; padding: 4px; font-size: 12px;")
+        self._set_toast_style(error=False)
         root.addWidget(self.lbl_toast)
 
         # Bottom touch-friendly control bar
@@ -613,11 +715,22 @@ class Q100CameraWindow(QMainWindow):
         self.signals = CamSignals()
         self.signals.frame_ready.connect(self.on_frame)
         self.signals.photo_saved.connect(self.on_photo_saved)
+        self.signals.photo_failed.connect(self.on_photo_failed)
         self.signals.status_msg.connect(self.on_status)
         self.signals.af_state.connect(self.on_af_state)
 
         self.worker = CameraWorker(lib, self.signals, self.cfg)
         self.worker.start()
+
+    def _set_toast_style(self, error: bool):
+        if error:
+            self.lbl_toast.setStyleSheet("background-color: #3a1518; color: #ff9e9e; padding: 4px; font-size: 12px;")
+        else:
+            self.lbl_toast.setStyleSheet("background-color: #141920; color: #a8c7fa; padding: 4px; font-size: 12px;")
+
+    def _show_toast(self, msg: str, error: bool = False):
+        self._set_toast_style(error=error)
+        self.lbl_toast.setText(msg)
 
     def on_frame(self, qimg: QImage, fps: float, luma: float, focus_pos: int):
         if self.gallery_mode:
@@ -634,34 +747,37 @@ class Q100CameraWindow(QMainWindow):
         if self.gallery_mode:
             return
         if not self.worker.request_af(cx, cy):
-            self.lbl_toast.setText("Front camera is fixed-focus")
+            self._show_toast("Front camera is fixed-focus")
 
     def on_af_center(self):
         if self.gallery_mode:
             return
         if not self.worker.request_af(0.5, 0.5):
-            self.lbl_toast.setText("Front camera is fixed-focus")
+            self._show_toast("Front camera is fixed-focus")
 
     def on_af_state(self, cx: float, cy: float, state: str, focus_pos: int):
         self.af_hide_timer.stop()
         self.view.set_af_box(cx, cy, state)
-        if state == "locked":
-            self.af_hide_timer.start(1300)
+        if state in ("locked", "failed"):
+            self.af_hide_timer.start(1500)
 
     def on_shoot(self):
         if self.gallery_mode:
             return
-        self.lbl_toast.setText("Capturing...")
+        self._show_toast("Capturing full-res JPEG...")
         self.view.setStyleSheet("background-color: #ffffff;")
         QTimer.singleShot(90, lambda: self.view.setStyleSheet("background-color: #000000;"))
         self.worker.request_photo()
 
-    def on_photo_saved(self, path: str):
-        self.lbl_toast.setText(f"Saved: {os.path.basename(path)}  (G: Gallery)")
+    def on_photo_saved(self, path: str, w: int, h: int):
+        self._show_toast(f"Saved: {os.path.basename(path)} ({w}x{h})")
+
+    def on_photo_failed(self, msg: str):
+        self._show_toast(msg, error=True)
 
     def on_status(self, msg: str):
         if not self.gallery_mode:
-            self.lbl_toast.setText(msg)
+            self._show_toast(msg, error=("Failed" in msg or "error" in msg.lower()))
 
     def on_flip(self):
         if self.gallery_mode:
@@ -673,11 +789,14 @@ class Q100CameraWindow(QMainWindow):
         if self.gallery_mode:
             return
         rot = self.worker.rotate_next()
-        self.lbl_toast.setText(f"Rotation saved: {rot}°")
+        self._show_toast(f"Rotation saved: {rot}°")
 
     def on_torch(self):
-        self.torch_on = not self.torch_on
-        write_sys(TORCH_SYS, 1 if self.torch_on else 0)
+        target = not self.torch_on
+        if not write_sys(TORCH_SYS, 1 if target else 0):
+            self._show_toast("Torch write failed", error=True)
+            return
+        self.torch_on = target
         self.btn_torch.setText("Torch*" if self.torch_on else "Torch")
 
     def _show_gallery_item(self):
@@ -685,7 +804,8 @@ class Q100CameraWindow(QMainWindow):
             self.view.setPixmap(QPixmap())
             self.view.setText("No Q100 photos in ~/Pictures")
             self.lbl_info.setText("GALLERY (0/0)")
-            self.lbl_toast.setText("G / Esc: Return to camera")
+            self.lbl_fps.setText("STREAMOFF")
+            self._show_toast("G / Esc: Return to camera")
             return
         self.gallery_idx = max(0, min(len(self.gallery_files) - 1, self.gallery_idx))
         path = self.gallery_files[self.gallery_idx]
@@ -696,7 +816,7 @@ class Q100CameraWindow(QMainWindow):
             self.view.setText(f"Cannot load {os.path.basename(path)}")
         self.lbl_info.setText(f"GALLERY ({self.gallery_idx + 1}/{len(self.gallery_files)})")
         self.lbl_fps.setText(f"{pix.width()}x{pix.height()}")
-        self.lbl_toast.setText(f"{os.path.basename(path)}  |  H/L: Browse  |  Del: Delete  |  G: Back")
+        self._show_toast(f"{os.path.basename(path)}  |  H/L: Browse  |  Del: Delete  |  G: Back")
 
     def enter_gallery(self):
         self.gallery_files = sorted(glob.glob(os.path.join(PICTURES_DIR, "Q100_*.jpg")), reverse=True)
@@ -711,7 +831,7 @@ class Q100CameraWindow(QMainWindow):
         self.gallery_mode = False
         self.worker.set_paused(False)
         self.btn_gal.setText("Gal")
-        self.lbl_toast.setText("Space:Shoot | Tap/A:AF | ,/.:Focus | F:Flip | T:Torch | G:Gallery")
+        self._show_toast("Resuming camera...")
 
     def on_toggle_gallery(self):
         if self.gallery_mode:
@@ -734,11 +854,13 @@ class Q100CameraWindow(QMainWindow):
                     self._show_gallery_item()
             elif k in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
                 if self.gallery_files:
-                    victim = self.gallery_files.pop(self.gallery_idx)
+                    victim = self.gallery_files[self.gallery_idx]
                     try:
                         os.remove(victim)
-                    except OSError:
-                        pass
+                    except OSError as e:
+                        self._show_toast(f"Delete failed: {e}", error=True)
+                        return
+                    self.gallery_files.pop(self.gallery_idx)
                     self._show_gallery_item()
             elif k == Qt.Key.Key_Q:
                 self.close()
@@ -749,13 +871,17 @@ class Q100CameraWindow(QMainWindow):
         elif k == Qt.Key.Key_A:
             self.on_af_center()
         elif k in (Qt.Key.Key_Comma, Qt.Key.Key_BracketLeft):
-            pos = self.worker.adjust_focus(-35)
+            pos, err = self.worker.adjust_focus(-35)
             if pos is not None:
-                self.lbl_toast.setText(f"Manual Focus (Far): {pos}")
+                self._show_toast(f"Manual Focus (Far): {pos}")
+            else:
+                self._show_toast(err, error=True)
         elif k in (Qt.Key.Key_Period, Qt.Key.Key_BracketRight):
-            pos = self.worker.adjust_focus(+35)
+            pos, err = self.worker.adjust_focus(+35)
             if pos is not None:
-                self.lbl_toast.setText(f"Manual Focus (Near): {pos}")
+                self._show_toast(f"Manual Focus (Near): {pos}")
+            else:
+                self._show_toast(err, error=True)
         elif k == Qt.Key.Key_F:
             self.on_flip()
         elif k == Qt.Key.Key_T:
@@ -766,10 +892,10 @@ class Q100CameraWindow(QMainWindow):
             self.enter_gallery()
         elif k in (Qt.Key.Key_K, Qt.Key.Key_Plus, Qt.Key.Key_Equal):
             ev = self.worker.adjust_ev(+0.5)
-            self.lbl_toast.setText(f"EV: {ev:+.1f}")
+            self._show_toast(f"EV: {ev:+.1f}")
         elif k in (Qt.Key.Key_J, Qt.Key.Key_Minus):
             ev = self.worker.adjust_ev(-0.5)
-            self.lbl_toast.setText(f"EV: {ev:+.1f}")
+            self._show_toast(f"EV: {ev:+.1f}")
         elif k in (Qt.Key.Key_Escape, Qt.Key.Key_Q):
             self.close()
         else:

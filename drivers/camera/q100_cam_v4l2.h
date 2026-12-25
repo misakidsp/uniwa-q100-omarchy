@@ -11,6 +11,18 @@
 #include <linux/videodev2.h>
 
 #define V4L2_META_FMT_MTK_PDAF		v4l2_fourcc('M', 'P', 'D', 'F')
+/*
+ * MediaTek ISP6s PAK_RAW10 (0x29) packs 4 x 10-bit RGGB pixels into a
+ * 40-bit little-endian bitstream (5 bytes):
+ *   p0 = b0 | ((b1 & 0x03) << 8)
+ *   p1 = (b1 >> 2) | ((b2 & 0x0f) << 6)
+ *   p2 = (b2 >> 4) | ((b3 & 0x3f) << 4)
+ *   p3 = (b3 >> 6) | (b4 << 2)
+ * This differs from standard MIPI V4L2_PIX_FMT_SRGGB10P (4 MSB bytes + 1 LSB
+ * byte), so advertise a dedicated MediaTek ISP FourCC to avoid misparsing by
+ * generic V4L2/libcamera consumers.
+ */
+#define V4L2_PIX_FMT_MTISP_SRGGB10	v4l2_fourcc('M', 'B', 'R', 'A')
 
 #define Q100_CSI2_DT_RAW8		0x2a
 #define Q100_CSI2_DT_RAW10		0x2b
