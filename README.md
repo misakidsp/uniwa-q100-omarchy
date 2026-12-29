@@ -17,6 +17,12 @@ Open-source mainline Linux bring-up and reproducible build scripts for running *
 2. **NEVER flash a `boot.img` containing an external ramdisk to the `boot` partition** on UNIWA Q100. Stock LK fails to boot with an external boot ramdisk. Always use the **ramdisk-less `boot_ramdiskless.img`** produced by these scripts (both DTB and `initramfs.cpio` are embedded inside `Image.gz`). `03-flash-fastboot.sh` automatically checks and aborts if an external ramdisk is present.
 3. **NEVER relock the bootloader** with custom partitions flashed, and **do not modify `vbmeta`** (e.g., no `--flags 1`). Only `boot_a` and `userdata` are flashed; `boot_b`, `vendor_boot`, `super`, `md1img`, `nvdata`, and `vbmeta` remain stock.
 
+### Operational Notes (Reboot, `s2idle` & Recovery)
+
+- **Prefer `poweroff` followed by power-on (cold boot) after extended `s2idle` uptime**: On MT6789, a normal warm `reboot` (via PSCI `SYSTEM_RESET`) can skip full cold DRAM re-initialization. After long uptime with many `s2idle` cycles, a warm reboot can occasionally trigger transient memory/read bitflips on the next boot (e.g., kernel Oops in `apply_relocate_add` while loading `wlan_drv_gen4m_6789` causing `q25-connsys.service` to time out, Btrfs `csum failed` / `zstd decompression failed` errors, and `greetd` / `NetworkManager` `SIGSEGV` crashes that leave the screen on `tty0`).
+- **Recovery if this occurs**: The underlying files on UFS are not damaged; **hold the Power button to force a PMIC cold reset** to recover cleanly. Afterwards, you can verify filesystem integrity with `sudo btrfs scrub start -B /`.
+- **UFS PM stability**: `rootfs/etc/udev/rules.d/65-q100-ufs-stability.rules` sets `rpm_lvl=0`, `spm_lvl=0`, and `power/control=on` on `11270000.ufs` to keep the UFS host/link `ACTIVE` and avoid unnecessary `HIBERN8` / `mphy` power-down / `vreg LPM` transitions during `s2idle` (where `ufsphy` is disabled in DT).
+
 ---
 
 ## 2. Hardware Support Status

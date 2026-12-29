@@ -1,1 +1,2 @@
-ACTION=="add", SUBSYSTEM=="platform", KERNEL=="11270000.ufs", ATTR{clkgate_enable}="0", ATTR{auto_hibern8}="0"
+# Keep MT6789 UFS host/link ACTIVE across runtime PM and s2idle (ufsphy is disabled in DT; AH8 is disabled via mediatek,ufs-disable-ah8)
+ACTION=="add", SUBSYSTEM=="platform", KERNEL=="11270000.ufs", ATTR{rpm_lvl}="0", ATTR{spm_lvl}="0", ATTR{power/control}="on"

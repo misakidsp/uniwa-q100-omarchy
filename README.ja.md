@@ -17,6 +17,12 @@
 2. **`boot` パーティションに外部 ramdisk を含む `boot.img` を絶対に焼かないでください**。UNIWA Q100 の LK は外部 ramdisk 付き `boot` で正常起動しません。必ず本スクリプトが生成する **ramdisk-less `boot_ramdiskless.img`（`Image.gz` 内蔵 DTB ＋ 内蔵 `initramfs.cpio`）** を使用してください。
 3. **カスタムパーティションのままブートローダーを再ロック（relock）しないでください**。また `vbmeta --flags 1` 等で検証設定を壊さないでください（`boot_a` と `userdata` のみを書き換え、`vbmeta` / `super` / `vendor_boot` / `boot_b` はストックのまま保持します）。
 
+### 運用上の注意（再起動・`s2idle`・復旧）
+
+- **長時間の `s2idle` 運用後の再起動は `poweroff` → 電源オン（コールドブート）を推奨**：MT6789 の通常 `reboot`（PSCI `SYSTEM_RESET` 経由のウォームリセット）では DRAM がコールド再初期化されない場合があり、長時間稼働・多数回の `s2idle` 後の `reboot` 直後に一過性のメモリ／読み込みビット化けが発生することがあります（症状例：`wlan_drv_gen4m_6789` 読み込み時のカーネル Oops → `q25-connsys.service` タイムアウト、Btrfs `csum failed` / `zstd decompression failed`、`greetd` や `NetworkManager` の `SIGSEGV` により GUI が起動せずコンソール画面に留まる）。
+- **発生時の復旧方法**：上記は一過性の読み込み破損でありディスク上のデータ自体は壊れていません。**電源ボタン長押しによる強制リセット（PMIC コールドリセット）** で正常起動へ復旧します。念のため復旧後に `sudo btrfs scrub start -B /` でファイルシステム整合性を確認してください。
+- **UFS 電源管理の安定化**：`rootfs/etc/udev/rules.d/65-q100-ufs-stability.rules` により、`11270000.ufs` に `rpm_lvl=0` / `spm_lvl=0` / `power/control=on` を設定し、`ufsphy` 無効環境での `s2idle` 中における不要な `HIBERN8`・`mphy` 電源断・`vreg LPM` 切替を抑止しています。
+
 ---
 
 ## 2. ハードウェア動作状況
